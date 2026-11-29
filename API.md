@@ -491,10 +491,20 @@ itself stopped (`containers_stopped`), and restarts them afterwards.
 
 ### `DELETE /backups/{backup_id}`
 
-Delete a backup record (does not delete the file from storage).
+Delete a backup record and its archive on the storage backend. If the remote
+delete fails, the record is kept and `500` is returned. If the record's storage
+backend has been deleted, only the record is removed and the archive is left
+where it is.
 
-**Response `204`:** No content  
-**Response `404`:** Not found
+**Response `200`:**
+```json
+{ "archive_deleted": true, "storage_missing": false }
+```
+`archive_deleted` is `false` when there was no archive (e.g. a failed backup) or
+its storage backend no longer exists (`storage_missing: true`).
+
+**Response `404`:** Not found  
+**Response `500`:** The remote delete failed; the record is kept
 
 ---
 

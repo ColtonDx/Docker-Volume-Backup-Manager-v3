@@ -9,6 +9,7 @@ import type {
   BackupRecord,
   DashboardStats,
   ImportBackupsResponse,
+  DeleteBackupResponse,
   JobDetailStats,
   LogEntry,
   MessageResponse,
@@ -103,7 +104,7 @@ export const fetchBackups = (params?: { job_id?: number; status?: string; limit?
 };
 export const fetchBackup = (id: number) => api.get<BackupRecord>(`/backups/${id}`);
 export const restoreBackup = (id: number) => api.post<MessageResponse>(`/backups/${id}/restore`);
-export const deleteBackup = (id: number) => api.delete<void>(`/backups/${id}`);
+export const deleteBackup = (id: number) => api.delete<DeleteBackupResponse>(`/backups/${id}`);
 export const importBackups = (jobId: number) => api.post<ImportBackupsResponse>(`/backups/import?job_id=${jobId}`);
 
 // ---- Logs ---------------------------------------------------------------

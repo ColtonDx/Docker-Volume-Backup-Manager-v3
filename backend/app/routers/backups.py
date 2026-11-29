@@ -66,18 +66,26 @@ def restore_backup(backup_id: int, db: Session = Depends(get_db)):
     return {"message": f"Restore initiated from backup #{backup_id}"}
 
 
-@router.delete("/{backup_id}", status_code=204)
+@router.delete("/{backup_id}")
 def delete_backup(backup_id: int, db: Session = Depends(get_db)):
+    """Delete a backup record and, where its storage backend still exists, its archive.
+
+    Returns whether the archive was deleted, and whether it was left in place
+    because its storage backend no longer exists.
+    """
     record = db.get(BackupRecord, backup_id)
     if not record:
         raise HTTPException(status_code=404, detail="Backup record not found")
 
     # Attempt to delete the file from its storage backend before removing the DB record.
     # If the storage delete fails we abort so the user can investigate (record stays intact).
+    archive_deleted = False
+    storage_missing = False
     if record.storage_path:
         # The record's own storage is where the archive was written. If that
-        # backend has been deleted there is nothing to delete remotely.
+        # backend has been deleted the archive cannot be reached from here.
         storage = record.storage
+        storage_missing = storage is None
         if storage:
             config = json.loads(storage.config_json or "{}")
             try:
@@ -87,9 +95,11 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
                     status_code=500,
                     detail=f"Failed to delete file from storage: {exc}",
                 )
+            archive_deleted = True
 
     db.delete(record)
     db.commit()
+    return {"archive_deleted": archive_deleted, "storage_missing": storage_missing}
 
 
 @router.post("/import")

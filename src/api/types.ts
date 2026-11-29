@@ -251,6 +251,12 @@ export interface TestResponse {
   message: string;
 }
 
+export interface DeleteBackupResponse {
+  archive_deleted: boolean;
+  /** True when the archive was left in place because its storage backend was deleted. */
+  storage_missing: boolean;
+}
+
 export interface ImportBackupsResponse {
   imported: number;
   skipped: number;

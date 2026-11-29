@@ -441,6 +441,7 @@ def test_worker_exiting_0_without_result_does_not_leave_running_record(client, s
     calls = []
     with patch("app.services.backup_service.multiprocessing.get_context",
                return_value=_fake_ctx(0, calls)), \
+         patch.object(backup_service, "_restart_recorded_containers") as restart, \
          patch("app.services.notification_service.notification_service.notify_event"):
         backup_service._run_with_timeout(seeded["job_id"], kind="backup")
 
@@ -449,6 +450,9 @@ def test_worker_exiting_0_without_result_does_not_leave_running_record(client, s
     (row,) = _records([record_id])
     assert row["status"] == "error"
     assert row["error_message"] == "Worker ended without recording a result"
+    # The worker's own finally restarted what it stopped; restarting again by
+    # recorded name could start containers the user has stopped since.
+    restart.assert_not_called()
     # And the job is deletable again.
     assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
 
@@ -583,7 +587,9 @@ def test_delete_storage_with_kept_history_is_refused(client, seeded):
     # row stays in history, detached from it.
     with patch("app.services.storage_service.storage_service.delete_remote"):
         for rid in seeded["record_ids"][:2]:
-            assert client.delete(f"/api/backups/{rid}").status_code == 204
+            res = client.delete(f"/api/backups/{rid}")
+            assert res.status_code == 200
+            assert res.json() == {"archive_deleted": True, "storage_missing": False}
     assert client.delete(f"/api/storages/{seeded['storage_id']}").status_code == 204
     (row,) = _records([seeded["record_ids"][2]])
     assert row["storage_id"] is None and row["status"] == "error"
@@ -625,8 +631,21 @@ def test_force_delete_storage_detaches_restorable_records(client, seeded):
 
     # Deleting such a record only removes the row (nothing to delete remotely).
     with patch("app.services.storage_service.storage_service.delete_remote") as rm:
-        assert client.delete(f"/api/backups/{seeded['record_ids'][0]}").status_code == 204
+        res = client.delete(f"/api/backups/{seeded['record_ids'][0]}")
+    assert res.status_code == 200
+    assert res.json() == {"archive_deleted": False, "storage_missing": True}
     rm.assert_not_called()
+
+    # A record without an archive: nothing deleted, and its storage is not "missing".
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    db = SessionLocal()
+    db.get(BackupRecord, seeded["record_ids"][2]).storage_path = None
+    db.commit()
+    db.close()
+    res = client.delete(f"/api/backups/{seeded['record_ids'][2]}")
+    assert res.json() == {"archive_deleted": False, "storage_missing": False}
 
 
 def test_delete_job_does_not_reattach_records_to_its_current_storage(client, seeded):
@@ -644,6 +663,24 @@ def test_delete_job_does_not_reattach_records_to_its_current_storage(client, see
     assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
     (row,) = _records([rid])
     assert row["storage_id"] is None
+
+
+def test_delete_storage_with_running_backup_is_refused_even_with_force(client, seeded):
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    db = SessionLocal()
+    db.get(BackupRecord, seeded["record_ids"][2]).status = "running"
+    db.commit()
+    db.close()
+
+    for url in (f"/api/storages/{seeded['storage_id']}",
+                f"/api/storages/{seeded['storage_id']}?force=true"):
+        res = client.delete(url)
+        assert res.status_code == 409
+        assert "still running" in res.json()["detail"]
+    assert all(r["storage_id"] == seeded["storage_id"] for r in _records(seeded["record_ids"]))
 
 
 def test_force_does_not_override_jobs_using_storage(client, seeded):

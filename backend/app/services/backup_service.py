@@ -234,7 +234,10 @@ class BackupService:
         except Exception as exc:
             logger.error("%s job %s: could not start worker process: %s", kind, job_name, exc)
             if kind == "backup":
-                self._mark_backup_incomplete(record_id, f"Could not start worker process: {exc}")
+                # Never started, so it stopped nothing.
+                self._mark_backup_incomplete(
+                    record_id, f"Could not start worker process: {exc}", restart_containers=False
+                )
             return
         worker.join(timeout)
 
@@ -267,7 +270,9 @@ class BackupService:
             # Exited normally; a worker that did its job has already moved the
             # record out of 'running'. If it has not (for whatever reason), do
             # not leave a phantom running record that blocks deleting the job.
-            self._mark_backup_incomplete(record_id, "Worker ended without recording a result")
+            self._mark_backup_incomplete(
+                record_id, "Worker ended without recording a result", restart_containers=False
+            )
 
     @staticmethod
     def _create_running_record(db, job):
@@ -291,11 +296,16 @@ class BackupService:
         db.refresh(record)
         return record
 
-    def _mark_backup_incomplete(self, record_id: int | None, message: str) -> None:
+    def _mark_backup_incomplete(
+        self, record_id: int | None, message: str, restart_containers: bool = True
+    ) -> None:
         """Mark this run's record failed when its worker did not finish.
 
         The record is looked up by its own id, not by job, so it is still found
-        if the job was deleted while the worker ran.
+        if the job was deleted while the worker ran. restart_containers=False
+        when the worker exited on its own: its finally block already restarted
+        what it stopped, and restarting by recorded name could start containers
+        the user has stopped since.
         """
         from app.database import SessionLocal
         from app.models import BackupRecord
@@ -312,7 +322,8 @@ class BackupService:
                 record.completed_at = datetime.now(timezone.utc)
                 db.commit()
                 job_name = record.display_job_name or f"record-{record_id}"
-                self._restart_recorded_containers(record, job_name)
+                if restart_containers:
+                    self._restart_recorded_containers(record, job_name)
                 notification_service.notify_event("failure", job_name, message)
         except Exception as exc:
             logger.error("Failed to mark incomplete job: %s", exc)

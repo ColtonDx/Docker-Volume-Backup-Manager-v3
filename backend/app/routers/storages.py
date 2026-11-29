@@ -96,6 +96,22 @@ def delete_storage(
             ),
         )
 
+    # A running backup may still upload here; detaching its record now would
+    # leave it a "success" that cannot be restored. force does not override.
+    running = (
+        db.query(BackupRecord)
+        .filter(BackupRecord.storage_id == storage.id, BackupRecord.status == "running")
+        .count()
+    )
+    if running:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A backup is still running on storage backend '{storage.name}'; "
+                "wait for it to finish before deleting the backend."
+            ),
+        )
+
     # Backups with an archive on this backend (including history kept from
     # deleted jobs) can only be restored or deleted through it.
     restorable = (
