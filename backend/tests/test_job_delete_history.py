@@ -228,6 +228,78 @@ def test_restore_of_deleted_job_uses_stored_custom_label(client, seeded):
     stop.assert_not_called()
 
 
+def test_restore_after_label_change_and_delete_uses_current_label(client, seeded):
+    """The job's label changed after the backups ran; deleting the job stores
+    the label the containers carry now, and the restore stops by that one."""
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord
+    from app.services.backup_service import backup_service
+
+    db = SessionLocal()
+    db.query(BackupRecord).filter(BackupRecord.id.in_(seeded["record_ids"])).update(
+        {BackupRecord.label_key: "old.key", BackupRecord.label_value: "old-value"},
+        synchronize_session=False,
+    )
+    job = db.get(BackupJob, seeded["job_id"])
+    job.label_value = "relabelled"
+    db.commit()
+    db.close()
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    assert all(r["label"] == ("custom.backup", "relabelled") for r in _records(seeded["record_ids"]))
+
+    looked_up = []
+
+    def fake_find(key, value):
+        looked_up.append((key, value))
+        raise RuntimeError("stop here")
+
+    with patch("app.services.storage_service.storage_service.download"), \
+         patch("app.services.docker_service.docker_service.find_containers_by_label", fake_find), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_restore(seeded["record_ids"][0])
+    assert looked_up == [("custom.backup", "relabelled")]
+
+
+def test_restore_also_stops_recorded_containers(client, seeded):
+    """Running containers named in containers_stopped are stopped too (union
+    with the label match, de-duplicated) and restarted afterwards."""
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    rid = seeded["record_ids"][0]
+    db = SessionLocal()
+    db.get(BackupRecord, rid).containers_stopped = json.dumps(["app-a", "app-b", "app-gone"])
+    db.commit()
+    db.close()
+
+    by_label = [
+        {"id": "bb", "name": "app-b", "status": "running"},
+        {"id": "dd", "name": "labelled-stopped", "status": "exited"},
+    ]
+    running = [
+        {"id": "aa", "name": "app-a", "status": "running"},
+        {"id": "bb", "name": "app-b", "status": "running"},
+        {"id": "zz", "name": "unrelated", "status": "running"},
+    ]
+    with patch("app.services.storage_service.storage_service.download"), \
+         patch("app.services.docker_service.docker_service.find_containers_by_label",
+               return_value=by_label), \
+         patch("app.services.docker_service.docker_service.list_containers",
+               return_value=running) as list_containers, \
+         patch("app.services.docker_service.docker_service.stop_containers",
+               side_effect=lambda ids: list(ids)) as stop, \
+         patch("app.services.docker_service.docker_service.start_containers") as start, \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        # No archive was downloaded, so the restore fails after stopping.
+        backup_service._run_restore(rid)
+
+    list_containers.assert_called_once_with(all=False)
+    stop.assert_called_once_with(["bb", "aa"])
+    start.assert_called_once_with(["bb", "aa"])
+
+
 def test_restore_of_detached_record_without_label_is_refused(client, seeded):
     """No stored label and no job: refuse rather than guess the containers."""
     from app.database import SessionLocal
@@ -307,11 +379,13 @@ def test_delete_job_while_worker_active_is_refused(client, seeded):
 # ----------------------------------------------------------------------
 
 class _FakeProcess:
-    def __init__(self, exitcode):
+    def __init__(self, exitcode, start_error=None):
         self.exitcode = exitcode
+        self._start_error = start_error
 
     def start(self):
-        pass
+        if self._start_error is not None:
+            raise self._start_error
 
     def join(self, timeout=None):
         pass
@@ -320,14 +394,26 @@ class _FakeProcess:
         return False
 
 
-def _fake_ctx(exitcode, calls, before_exit=None):
+def _fake_ctx(exitcode, calls, before_exit=None, start_error=None):
     class _Ctx:
         def Process(self, target, args, daemon):  # noqa: N802 - mirrors multiprocessing
             calls.append(args)
             if before_exit:
                 before_exit(args)
-            return _FakeProcess(exitcode)
+            return _FakeProcess(exitcode, start_error)
     return _Ctx()
+
+
+def _finish_record(args):
+    """What a worker that did its job leaves behind."""
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    db = SessionLocal()
+    rec = db.get(BackupRecord, args[1])
+    rec.status = "success"
+    db.commit()
+    db.close()
 
 
 def test_parent_creates_running_record_and_passes_its_id(client, seeded):
@@ -335,7 +421,7 @@ def test_parent_creates_running_record_and_passes_its_id(client, seeded):
 
     calls = []
     with patch("app.services.backup_service.multiprocessing.get_context",
-               return_value=_fake_ctx(0, calls)):
+               return_value=_fake_ctx(0, calls, _finish_record)):
         backup_service._run_with_timeout(seeded["job_id"], kind="backup")
 
     assert len(calls) == 1
@@ -343,10 +429,76 @@ def test_parent_creates_running_record_and_passes_its_id(client, seeded):
     assert job_id == seeded["job_id"]
     seeded["record_ids"].append(record_id)
     (row,) = _records([record_id])
-    assert row["status"] == "running"  # the (fake) worker never finished it
+    assert row["status"] == "success", "a finished worker's result was overwritten"
     assert row["job_name"] == seeded["job_name"]
     assert row["storage_id"] == seeded["storage_id"]
     assert row["label"] == seeded["label"]
+
+
+def test_worker_exiting_0_without_result_does_not_leave_running_record(client, seeded):
+    from app.services.backup_service import backup_service
+
+    calls = []
+    with patch("app.services.backup_service.multiprocessing.get_context",
+               return_value=_fake_ctx(0, calls)), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_with_timeout(seeded["job_id"], kind="backup")
+
+    record_id = calls[0][1]
+    seeded["record_ids"].append(record_id)
+    (row,) = _records([record_id])
+    assert row["status"] == "error"
+    assert row["error_message"] == "Worker ended without recording a result"
+    # And the job is deletable again.
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+
+
+def test_worker_start_failure_marks_record_failed(client, seeded):
+    from app.services.backup_service import backup_service
+
+    calls = []
+    with patch("app.services.backup_service.multiprocessing.get_context",
+               return_value=_fake_ctx(None, calls, start_error=OSError("no spawn"))), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_with_timeout(seeded["job_id"], kind="backup")  # must not raise
+
+    record_id = calls[0][1]
+    seeded["record_ids"].append(record_id)
+    (row,) = _records([record_id])
+    assert row["status"] == "error"
+    assert "Could not start worker process: no spawn" in row["error_message"]
+
+
+def test_worker_failure_before_loading_record_still_marks_it(client, seeded):
+    """An exception before the parent-created record is loaded (here: the
+    first DB read fails) must still mark that record, found by id."""
+    from sqlalchemy.orm import Session
+
+    from app.database import SessionLocal
+    from app.models import BackupJob
+    from app.services.backup_service import backup_service
+
+    db = SessionLocal()
+    record_id = backup_service._create_running_record(db, db.get(BackupJob, seeded["job_id"])).id
+    db.close()
+    seeded["record_ids"].append(record_id)
+
+    real_get = Session.get
+    state = {"failed": False}
+
+    def flaky_get(self, *args, **kwargs):
+        if not state["failed"]:
+            state["failed"] = True
+            raise RuntimeError("database hiccup")
+        return real_get(self, *args, **kwargs)
+
+    with patch.object(Session, "get", flaky_get), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_backup(seeded["job_id"], record_id)
+
+    (row,) = _records([record_id])
+    assert row["status"] == "error"
+    assert "database hiccup" in row["error_message"]
 
 
 def test_crashed_worker_record_is_marked_after_job_was_deleted(client, seeded):
@@ -421,13 +573,83 @@ def test_delete_storage_with_kept_history_is_refused(client, seeded):
 
     res = client.delete(f"/api/storages/{seeded['storage_id']}")
     assert res.status_code == 409
-    assert "3 recorded backup(s)" in res.json()["detail"]
+    detail = res.json()["detail"]
+    # Only the two successful records hold an archive; the error row does not count.
+    assert detail["code"] == "storage_has_backups"
+    assert detail["backup_count"] == 2
+    assert "no longer be restored" in detail["message"]
 
-    # Once the kept records are deleted, the backend can go.
+    # Once the restorable records are deleted, the backend can go; the error
+    # row stays in history, detached from it.
     with patch("app.services.storage_service.storage_service.delete_remote"):
-        for rid in seeded["record_ids"]:
+        for rid in seeded["record_ids"][:2]:
             assert client.delete(f"/api/backups/{rid}").status_code == 204
     assert client.delete(f"/api/storages/{seeded['storage_id']}").status_code == 204
+    (row,) = _records([seeded["record_ids"][2]])
+    assert row["storage_id"] is None and row["status"] == "error"
+
+
+def test_delete_storage_with_only_failed_records_is_allowed(client, seeded):
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    db = SessionLocal()
+    db.query(BackupRecord).filter(BackupRecord.id.in_(seeded["record_ids"])).update(
+        {BackupRecord.status: "error"}, synchronize_session=False
+    )
+    db.commit()
+    db.close()
+
+    assert client.delete(f"/api/storages/{seeded['storage_id']}").status_code == 204
+    assert all(r["storage_id"] is None for r in _records(seeded["record_ids"]))
+
+
+def test_force_delete_storage_detaches_restorable_records(client, seeded):
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+
+    res = client.delete(f"/api/storages/{seeded['storage_id']}?force=true")
+    assert res.status_code == 204, res.text
+
+    rows = _records(seeded["record_ids"])
+    assert len(rows) == 3, "force delete removed history"
+    assert all(r["storage_id"] is None for r in rows)
+
+    listed = {b["id"] for b in client.get("/api/backups?limit=500").json()}
+    assert set(seeded["record_ids"]) <= listed
+
+    # They can no longer be restored, and say why.
+    res = client.post(f"/api/backups/{seeded['record_ids'][0]}/restore")
+    assert res.status_code == 409
+    assert "storage backend" in res.json()["detail"]
+
+    # Deleting such a record only removes the row (nothing to delete remotely).
+    with patch("app.services.storage_service.storage_service.delete_remote") as rm:
+        assert client.delete(f"/api/backups/{seeded['record_ids'][0]}").status_code == 204
+    rm.assert_not_called()
+
+
+def test_delete_job_does_not_reattach_records_to_its_current_storage(client, seeded):
+    """Records detached from a force-deleted backend stay unrestorable; deleting
+    the job must not point them at the job's current (different) storage."""
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    rid = seeded["record_ids"][0]
+    db = SessionLocal()
+    db.get(BackupRecord, rid).storage_id = None  # as a forced storage delete leaves it
+    db.commit()
+    db.close()
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    (row,) = _records([rid])
+    assert row["storage_id"] is None
+
+
+def test_force_does_not_override_jobs_using_storage(client, seeded):
+    res = client.delete(f"/api/storages/{seeded['storage_id']}?force=true")
+    assert res.status_code == 409
+    assert seeded["job_name"] in res.json()["detail"]
 
 
 def _import_with_files(client, job_id, paths):

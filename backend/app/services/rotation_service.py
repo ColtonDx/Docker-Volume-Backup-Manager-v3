@@ -77,7 +77,15 @@ class RotationService:
                     # Try to delete from storage
                     # The record's own storage is where the archive was written;
                     # the job's may have changed since.
-                    storage = rec.storage or job.storage
+                    storage = rec.storage
+                    if rec.storage_path and storage is None:
+                        # Its storage backend was deleted: the archive cannot be
+                        # reached, so keep the row rather than silently orphan it.
+                        logger.warning(
+                            "Retention: keeping backup #%s, its storage backend no longer exists",
+                            rec.id,
+                        )
+                        continue
                     if rec.storage_path and storage:
                         try:
                             config = json.loads(storage.config_json or "{}")

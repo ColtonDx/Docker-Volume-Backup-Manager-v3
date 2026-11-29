@@ -330,12 +330,33 @@ Update a storage backend. All fields optional.
 
 ### `DELETE /storages/{storage_id}`
 
-Delete a storage backend.
+Delete a storage backend. Backup records that pointed at it are detached
+(`storage_id` set to `null`); they stay in history.
+
+**Query params:**
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `force` | bool | Delete even though restorable backups are stored on it (default `false`) |
+
+Restorable backups are records with status `success` or `warning` and a
+`storage_path`. With `force=true` they stay listed in history but can no longer
+be restored from DVBM; the archives themselves are not deleted.
 
 **Response `204`:** No content  
 **Response `404`:** Not found  
-**Response `409`:** A job still uses the backend, or recorded backups (including
-those kept from deleted jobs) are still stored on it
+**Response `409`:** A job still uses the backend (`detail` is a message string;
+`force` does not override this), or, without `force`, restorable backups are
+stored on it:
+```json
+{
+  "detail": {
+    "code": "storage_has_backups",
+    "backup_count": 3,
+    "message": "Storage backend 'nas' holds 3 recorded backup(s). ..."
+  }
+}
+```
 
 ---
 
@@ -459,7 +480,12 @@ Restore volumes from a backup record. Only works on `status = "success"` records
 **Response `400`:** Not a successful backup  
 **Response `404`:** Not found  
 **Response `409`:** The backup's job was deleted and the record has no stored
-container label, so the containers to stop cannot be determined safely
+container label, so the containers to stop cannot be determined safely; or the
+storage backend the archive was written to has been deleted
+
+A restore stops the containers matching the job's label (or, once the job is
+deleted, the label stored on the record) plus any running containers the backup
+itself stopped (`containers_stopped`), and restarts them afterwards.
 
 ---
 

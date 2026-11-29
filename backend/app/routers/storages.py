@@ -1,7 +1,7 @@
 import json
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -73,7 +73,11 @@ def update_storage(storage_id: int, body: StorageBackendUpdate, db: Session = De
 
 
 @router.delete("/{storage_id}", status_code=204)
-def delete_storage(storage_id: int, db: Session = Depends(get_db)):
+def delete_storage(
+    storage_id: int,
+    force: bool = Query(False, description="Delete even if restorable backups are stored on it"),
+    db: Session = Depends(get_db),
+):
     storage = db.get(StorageBackend, storage_id)
     if not storage:
         raise HTTPException(status_code=404, detail="Storage backend not found")
@@ -92,18 +96,37 @@ def delete_storage(storage_id: int, db: Session = Depends(get_db)):
             ),
         )
 
-    # Kept history (including that of deleted jobs) needs the backend to be
-    # restored or deleted; removing it would leave those archives unreachable.
-    record_count = db.query(BackupRecord).filter(BackupRecord.storage_id == storage.id).count()
-    if record_count:
+    # Backups with an archive on this backend (including history kept from
+    # deleted jobs) can only be restored or deleted through it.
+    restorable = (
+        db.query(BackupRecord)
+        .filter(
+            BackupRecord.storage_id == storage.id,
+            BackupRecord.status.in_(["success", "warning"]),
+            BackupRecord.storage_path.isnot(None),
+        )
+        .count()
+    )
+    if restorable and not force:
         raise HTTPException(
             status_code=409,
-            detail=(
-                f"Storage backend '{storage.name}' still holds {record_count} recorded "
-                "backup(s). Delete them on the Restore page before removing the backend."
-            ),
+            detail={
+                "code": "storage_has_backups",
+                "backup_count": restorable,
+                "message": (
+                    f"Storage backend '{storage.name}' holds {restorable} recorded "
+                    "backup(s). Delete them on the Restore page first, or delete the "
+                    "backend anyway (force=true): those backups stay in history but "
+                    "can no longer be restored from DVBM. The archives themselves "
+                    "are not deleted."
+                ),
+            },
         )
 
+    # Detach every record from the backend (explicitly, whatever the FK pragma).
+    db.query(BackupRecord).filter(BackupRecord.storage_id == storage.id).update(
+        {BackupRecord.storage_id: None}, synchronize_session=False
+    )
     db.delete(storage)
     db.commit()
 

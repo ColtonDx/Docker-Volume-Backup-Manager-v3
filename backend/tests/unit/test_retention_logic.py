@@ -77,6 +77,7 @@ def seed(session, *, min_backups, max_backups, ages_days, retention_days=30):
     for age in ages_days:
         session.add(BackupRecord(
             job_id=job.id,
+            storage_id=storage.id,
             status="success",
             started_at=now - timedelta(days=age),
             size_bytes=100,

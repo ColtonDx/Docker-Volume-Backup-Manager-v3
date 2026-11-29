@@ -89,6 +89,11 @@ def restore_label(record) -> tuple[str, str] | None:
     return None
 
 
+STORAGE_GONE_MESSAGE = (
+    "The storage backend this backup was written to has been deleted, so it "
+    "cannot be restored from here."
+)
+
 RESTORE_NO_LABEL_MESSAGE = (
     "This backup's job has been deleted and the backup does not record which "
     "containers use its volumes, so it cannot be restored safely here. Re-create "
@@ -224,7 +229,13 @@ class BackupService:
         ctx = multiprocessing.get_context("spawn")
         args = (entity_id, record_id) if kind == "backup" else (entity_id,)
         worker = ctx.Process(target=target, args=args, daemon=True)
-        worker.start()
+        try:
+            worker.start()
+        except Exception as exc:
+            logger.error("%s job %s: could not start worker process: %s", kind, job_name, exc)
+            if kind == "backup":
+                self._mark_backup_incomplete(record_id, f"Could not start worker process: {exc}")
+            return
         worker.join(timeout)
 
         if worker.is_alive():
@@ -252,6 +263,11 @@ class BackupService:
                 self._mark_backup_incomplete(
                     record_id, f"Worker process exited abnormally (code {worker.exitcode})"
                 )
+        elif kind == "backup":
+            # Exited normally; a worker that did its job has already moved the
+            # record out of 'running'. If it has not (for whatever reason), do
+            # not leave a phantom running record that blocks deleting the job.
+            self._mark_backup_incomplete(record_id, "Worker ended without recording a result")
 
     @staticmethod
     def _create_running_record(db, job):
@@ -551,8 +567,11 @@ class BackupService:
 
             job_name = "unknown"
             try:
-                if record is not None:
-                    record = db.get(BackupRecord, record.id)
+                # The parent-created record may not have been loaded yet if the
+                # failure came first; find it by id so it is still marked.
+                rid = record.id if record is not None else record_id
+                if rid is not None:
+                    record = db.get(BackupRecord, rid)
                 j = db.get(BackupJob, job_id)
                 if j:
                     job_name = j.name
@@ -653,8 +672,7 @@ class BackupService:
                 return
 
             # The job may have been deleted since; its records are kept, with
-            # the job's name and storage stored on the record itself.
-            job = record.job
+            # the job's name, label and storage stored on the record itself.
             job_name = record.display_job_name or "unknown"
 
             label = restore_label(record)
@@ -669,11 +687,11 @@ class BackupService:
             local_archive = temp_dir / f"restore_{backup_id}.tar.gz"
 
             if record.storage_path:
-                storage = record.storage or (job.storage if job else None)
+                # Only the record's own storage: the job's current one is not
+                # where this archive was written.
+                storage = record.storage
                 if storage is None:
-                    raise RuntimeError(
-                        "The storage backend this backup was written to no longer exists"
-                    )
+                    raise RuntimeError(STORAGE_GONE_MESSAGE)
                 storage_config = json.loads(storage.config_json or "{}")
                 storage_service.download(
                     storage.type, storage_config, record.storage_path, str(local_archive)
@@ -687,6 +705,18 @@ class BackupService:
             label_key, label_value = label
             containers = docker_service.find_containers_by_label(label_key, label_value)
             running_ids = [c["id"] for c in containers if c["status"] == "running"]
+            # Also the containers this backup stopped, by name: they used these
+            # volumes then, and still may if their label has changed since.
+            try:
+                recorded_names = set(json.loads(record.containers_stopped or "[]"))
+            except (json.JSONDecodeError, TypeError):
+                recorded_names = set()
+            if recorded_names:
+                # all=False: only running containers, and not served from the
+                # list cache, so the status is current.
+                for c in docker_service.list_containers(all=False):
+                    if c["name"] in recorded_names and c["id"] not in running_ids:
+                        running_ids.append(c["id"])
             stopped = docker_service.stop_containers(running_ids)
 
             # 3. Split the archive per volume and import via helper containers

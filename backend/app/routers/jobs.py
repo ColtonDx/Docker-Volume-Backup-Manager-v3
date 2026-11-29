@@ -213,14 +213,13 @@ def delete_job(job_id: int, db: Session = Depends(get_db)):
         {
             BackupRecord.job_id: None,
             BackupRecord.job_name: job.name,
-            BackupRecord.storage_id: func.coalesce(BackupRecord.storage_id, job.storage_id),
-            # Restores use these to stop the right containers once the job is gone.
-            BackupRecord.label_key: func.coalesce(
-                BackupRecord.label_key, job.label_key or settings.DOCKER_LABEL_KEY
-            ),
-            BackupRecord.label_value: func.coalesce(
-                BackupRecord.label_value, job.label_value or job.name
-            ),
+            # storage_id is left as is: every record already names the backend
+            # its archive is on, and NULL means that backend was deleted.
+            # Restores use these to stop the right containers once the job is
+            # gone: the job's label as it is now, which is what the containers
+            # carry now, not the one stored when each backup ran.
+            BackupRecord.label_key: job.label_key or settings.DOCKER_LABEL_KEY,
+            BackupRecord.label_value: job.label_value or job.name,
         },
         synchronize_session=False,
     )

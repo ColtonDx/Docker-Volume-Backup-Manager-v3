@@ -78,7 +78,8 @@ export const fetchStorages = () => api.get<StorageBackend[]>("/storages");
 export const fetchStorage = (id: number) => api.get<StorageBackend>(`/storages/${id}`);
 export const createStorage = (data: StorageBackendCreate) => api.post<StorageBackend>("/storages", data);
 export const updateStorage = (id: number, data: StorageBackendUpdate) => api.put<StorageBackend>(`/storages/${id}`, data);
-export const deleteStorage = (id: number) => api.delete<void>(`/storages/${id}`);
+export const deleteStorage = (id: number, force = false) =>
+  api.delete<void>(`/storages/${id}${force ? "?force=true" : ""}`);
 export const testStorage = (id: number) => api.post<TestResponse>(`/storages/${id}/test`);
 export const fetchRcloneRemotes = () => api.get<{ remotes: string[]; error?: string }>("/storages/rclone/remotes");
 

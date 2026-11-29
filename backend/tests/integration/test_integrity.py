@@ -473,6 +473,11 @@ def test_imported_backup_without_a_volume_list_still_restores(
     # Re-create the record the way the import endpoint does: no volume list.
     imported = BackupRecord(
         job_id=job.id,
+        # As POST /api/backups/import writes it: the record names its storage.
+        job_name=job.name,
+        storage_id=job.storage_id,
+        label_key=job.label_key,
+        label_value=job.label_value,
         status="success",
         size_bytes=record.size_bytes,
         storage_path=record.storage_path,

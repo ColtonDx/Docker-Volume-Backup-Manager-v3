@@ -127,7 +127,8 @@ handles the ordering. Deleting a job keeps its records (`job_id` becomes NULL,
 
 `test_job_delete_history.py` (no Docker) covers job deletion keeping history,
 the 409 for a job with a backup in flight, restores of a deleted job's records
-(stored label and storage; refused when no label is stored), storage deletion
-with kept history, import de-duplication, the parent-created run record, and
+(stored or current label, recorded containers; refused when no label is
+stored), storage deletion with kept history (including `force=true`), import
+de-duplication, the parent-created run record and its failure paths, and
 schema migration 5 against a database built with the previous `backup_records`
 schema, including rollback when it fails after the table swap.

@@ -11,7 +11,12 @@ from app.config import settings
 from app.database import get_db
 from app.models import BackupJob, BackupRecord, LogEntry
 from app.schemas import BackupRecordOut
-from app.services.backup_service import RESTORE_NO_LABEL_MESSAGE, backup_service, restore_label
+from app.services.backup_service import (
+    RESTORE_NO_LABEL_MESSAGE,
+    STORAGE_GONE_MESSAGE,
+    backup_service,
+    restore_label,
+)
 from app.services.storage_service import storage_service
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -54,6 +59,8 @@ def restore_backup(backup_id: int, db: Session = Depends(get_db)):
         )
     if restore_label(record) is None:
         raise HTTPException(status_code=409, detail=RESTORE_NO_LABEL_MESSAGE)
+    if record.storage_path and record.storage is None:
+        raise HTTPException(status_code=409, detail=STORAGE_GONE_MESSAGE)
 
     backup_service.restore_backup(backup_id)
     return {"message": f"Restore initiated from backup #{backup_id}"}
@@ -68,10 +75,9 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
     # Attempt to delete the file from its storage backend before removing the DB record.
     # If the storage delete fails we abort so the user can investigate (record stays intact).
     if record.storage_path:
-        # The record's own storage is where the archive was written; fall back
-        # to the job's for records that predate storage_id.
-        job = record.job  # lazy-joined relationship
-        storage = record.storage or (job.storage if job else None)
+        # The record's own storage is where the archive was written. If that
+        # backend has been deleted there is nothing to delete remotely.
+        storage = record.storage
         if storage:
             config = json.loads(storage.config_json or "{}")
             try:
