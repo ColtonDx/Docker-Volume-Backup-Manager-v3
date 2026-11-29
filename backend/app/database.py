@@ -487,6 +487,8 @@ CREATE TABLE backup_records__m005 (
     job_id INTEGER,
     job_name VARCHAR,
     storage_id INTEGER,
+    label_key VARCHAR,
+    label_value VARCHAR,
     status VARCHAR NOT NULL,
     size_bytes BIGINT,
     duration_seconds FLOAT,
@@ -504,7 +506,7 @@ CREATE TABLE backup_records__m005 (
 """
 
 _M005_COLUMNS = (
-    "id", "job_id", "job_name", "storage_id", "status", "size_bytes",
+    "id", "job_id", "job_name", "storage_id", "label_key", "label_value", "status", "size_bytes",
     "duration_seconds", "file_path", "storage_path", "started_at",
     "completed_at", "error_message", "containers_stopped", "volumes_backed_up",
 )
@@ -512,7 +514,7 @@ _M005_COLUMNS = (
 
 def _m005_records_needs_rebuild(cur) -> bool:
     cols = {row[1]: row for row in cur.execute("PRAGMA table_info(backup_records)")}
-    if "job_name" not in cols or "storage_id" not in cols:
+    if not {"job_name", "storage_id", "label_key", "label_value"} <= cols.keys():
         return True
     if cols["job_id"][3]:  # notnull
         return True
@@ -524,20 +526,51 @@ def _m005_records_needs_rebuild(cur) -> bool:
     return False
 
 
+def _m005_backfill(cur) -> None:
+    """Fill the per-record job details from the job, where still missing."""
+    cur.execute(
+        "UPDATE backup_records SET job_name = "
+        "(SELECT j.name FROM backup_jobs j WHERE j.id = backup_records.job_id) "
+        "WHERE job_name IS NULL AND job_id IS NOT NULL"
+    )
+    cur.execute(
+        "UPDATE backup_records SET storage_id = "
+        "(SELECT s.id FROM backup_jobs j JOIN storage_backends s ON s.id = j.storage_id "
+        "WHERE j.id = backup_records.job_id) "
+        "WHERE storage_id IS NULL AND job_id IS NOT NULL"
+    )
+    # The effective label, as the backup itself resolves it: an empty key means
+    # the configured default, an empty value means the job name.
+    cur.execute(
+        "UPDATE backup_records SET label_key = "
+        "(SELECT COALESCE(NULLIF(j.label_key, ''), ?) FROM backup_jobs j "
+        "WHERE j.id = backup_records.job_id) "
+        "WHERE label_key IS NULL AND job_id IS NOT NULL",
+        (settings.DOCKER_LABEL_KEY,),
+    )
+    cur.execute(
+        "UPDATE backup_records SET label_value = "
+        "(SELECT COALESCE(NULLIF(j.label_value, ''), j.name) FROM backup_jobs j "
+        "WHERE j.id = backup_records.job_id) "
+        "WHERE label_value IS NULL AND job_id IS NOT NULL"
+    )
+
+
 def _m005_keep_history_on_job_delete(conn) -> None:
     """Keep backup records when their job is deleted.
 
     backup_records.job_id becomes nullable with ON DELETE SET NULL, and each
-    record gains job_name and storage_id (backfilled from its job) so a record
-    whose job is gone still says where it came from and can still be restored.
+    record gains job_name, storage_id, label_key and label_value (backfilled
+    from its job) so a record whose job is gone still says where it came from,
+    where its archive is, and which containers a restore must stop.
 
     SQLite cannot alter a foreign key in place, so the table is rebuilt using
     SQLite's documented procedure: foreign keys off, then in one transaction
     create the new table, copy every row, drop the old table, rename, recreate
-    the indexes and triggers, and run foreign_key_check. Any failure rolls the
-    whole transaction back and leaves the original table untouched. Records
-    whose job no longer exists (left behind by versions that did not enforce
-    foreign keys) are kept with job_id NULL.
+    the indexes and triggers, backfill, and run foreign_key_check. Any failure
+    rolls the whole transaction back and leaves the original table untouched.
+    Records whose job no longer exists (left behind by versions that did not
+    enforce foreign keys) are kept with job_id NULL.
     """
     conn.commit()  # end any SQLAlchemy-level transaction
     raw = conn.connection.dbapi_connection
@@ -549,28 +582,18 @@ def _m005_keep_history_on_job_delete(conn) -> None:
         if not _m005_records_needs_rebuild(cur):
             # Fresh install (created from the current model): only backfill.
             cur.execute("BEGIN")
-            cur.execute(
-                "UPDATE backup_records SET job_name = "
-                "(SELECT name FROM backup_jobs WHERE backup_jobs.id = backup_records.job_id) "
-                "WHERE job_name IS NULL AND job_id IS NOT NULL"
-            )
-            cur.execute(
-                "UPDATE backup_records SET storage_id = "
-                "(SELECT storage_id FROM backup_jobs WHERE backup_jobs.id = backup_records.job_id) "
-                "WHERE storage_id IS NULL AND job_id IS NOT NULL"
-            )
-            raw.commit()
+            try:
+                _m005_backfill(cur)
+                raw.commit()
+            except Exception:
+                raw.rollback()
+                raise
             return
 
         old_cols = [row[1] for row in cur.execute("PRAGMA table_info(backup_records)")]
         # Indexes and triggers on the old table are dropped with it; keep their
         # definitions to recreate them. Auto-indexes have no SQL and need none.
-        extras = [
-            row[0] for row in cur.execute(
-                "SELECT sql FROM sqlite_master WHERE tbl_name = 'backup_records' "
-                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
-            )
-        ]
+        extras = _m005_saved_extras(cur)
 
         # Must be set outside a transaction; it is a no-op inside one.
         cur.execute("PRAGMA foreign_keys=OFF")
@@ -583,25 +606,14 @@ def _m005_keep_history_on_job_delete(conn) -> None:
                 select_exprs = []
                 for col in _M005_COLUMNS:
                     if col == "job_id":
+                        # Dangling references become NULL (the job is gone).
                         select_exprs.append(
                             "(SELECT j.id FROM backup_jobs j WHERE j.id = r.job_id)"
                         )
-                    elif col == "job_name":
-                        expr = "(SELECT j.name FROM backup_jobs j WHERE j.id = r.job_id)"
-                        if "job_name" in old_cols:
-                            expr = f"COALESCE(r.job_name, {expr})"
-                        select_exprs.append(expr)
-                    elif col == "storage_id":
-                        expr = (
-                            "(SELECT s.id FROM storage_backends s WHERE s.id = "
-                            "(SELECT j.storage_id FROM backup_jobs j WHERE j.id = r.job_id))"
+                    elif col == "storage_id" and col in old_cols:
+                        select_exprs.append(
+                            "(SELECT s.id FROM storage_backends s WHERE s.id = r.storage_id)"
                         )
-                        if "storage_id" in old_cols:
-                            expr = (
-                                "COALESCE((SELECT s.id FROM storage_backends s "
-                                f"WHERE s.id = r.storage_id), {expr})"
-                            )
-                        select_exprs.append(expr)
                     elif col in old_cols:
                         select_exprs.append(f"r.{col}")
                     else:
@@ -624,6 +636,8 @@ def _m005_keep_history_on_job_delete(conn) -> None:
                 for sql in extras:
                     cur.execute(sql)
 
+                _m005_backfill(cur)
+
                 problems = list(cur.execute("PRAGMA foreign_key_check(backup_records)"))
                 if problems:
                     raise RuntimeError(
@@ -642,6 +656,16 @@ def _m005_keep_history_on_job_delete(conn) -> None:
         )
     finally:
         cur.close()
+
+
+def _m005_saved_extras(cur) -> list[str]:
+    """SQL of the indexes and triggers defined on backup_records."""
+    return [
+        row[0] for row in cur.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'backup_records' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        )
+    ]
 
 
 # Registry: (version, description, function)

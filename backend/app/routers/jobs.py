@@ -8,6 +8,7 @@ from sqlalchemy import func, case
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
+from app.config import settings
 from app.database import get_db
 from app.models import BackupJob, BackupRecord, LogEntry
 from app.schemas import BackupJobCreate, BackupJobOut, BackupJobUpdate, JobDetailStats
@@ -213,6 +214,13 @@ def delete_job(job_id: int, db: Session = Depends(get_db)):
             BackupRecord.job_id: None,
             BackupRecord.job_name: job.name,
             BackupRecord.storage_id: func.coalesce(BackupRecord.storage_id, job.storage_id),
+            # Restores use these to stop the right containers once the job is gone.
+            BackupRecord.label_key: func.coalesce(
+                BackupRecord.label_key, job.label_key or settings.DOCKER_LABEL_KEY
+            ),
+            BackupRecord.label_value: func.coalesce(
+                BackupRecord.label_value, job.label_value or job.name
+            ),
         },
         synchronize_session=False,
     )

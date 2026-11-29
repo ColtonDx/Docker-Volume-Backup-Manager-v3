@@ -114,6 +114,10 @@ class BackupRecord(Base):
     # rather than the job's current storage, which may have changed since, and
     # it keeps the archive reachable after the job is gone.
     storage_id = Column(Integer, ForeignKey("storage_backends.id", ondelete="SET NULL"), nullable=True)
+    # The job's effective container label at backup time. A restore after the
+    # job is deleted uses it to stop the right containers.
+    label_key = Column(String, nullable=True)
+    label_value = Column(String, nullable=True)
     status = Column(String, nullable=False)  # running | success | error | warning
     size_bytes = Column(BigInteger, nullable=True)
     duration_seconds = Column(Float, nullable=True)

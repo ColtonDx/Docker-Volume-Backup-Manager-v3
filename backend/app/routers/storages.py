@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.database import get_db
-from app.models import StorageBackend
+from app.models import BackupJob, BackupRecord, StorageBackend
 from app.schemas import StorageBackendCreate, StorageBackendOut, StorageBackendUpdate
 from app.services import rclone_config
 
@@ -77,6 +77,33 @@ def delete_storage(storage_id: int, db: Session = Depends(get_db)):
     storage = db.get(StorageBackend, storage_id)
     if not storage:
         raise HTTPException(status_code=404, detail="Storage backend not found")
+
+    job_names = [
+        name for (name,) in
+        db.query(BackupJob.name).filter(BackupJob.storage_id == storage.id).order_by(BackupJob.name)
+    ]
+    if job_names:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Storage backend '{storage.name}' is used by "
+                f"{len(job_names)} job(s): {', '.join(job_names)}. "
+                "Move those jobs to another storage backend or delete them first."
+            ),
+        )
+
+    # Kept history (including that of deleted jobs) needs the backend to be
+    # restored or deleted; removing it would leave those archives unreachable.
+    record_count = db.query(BackupRecord).filter(BackupRecord.storage_id == storage.id).count()
+    if record_count:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Storage backend '{storage.name}' still holds {record_count} recorded "
+                "backup(s). Delete them on the Restore page before removing the backend."
+            ),
+        )
+
     db.delete(storage)
     db.commit()
 

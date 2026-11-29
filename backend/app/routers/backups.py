@@ -7,10 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
+from app.config import settings
 from app.database import get_db
 from app.models import BackupJob, BackupRecord, LogEntry
 from app.schemas import BackupRecordOut
-from app.services.backup_service import backup_service
+from app.services.backup_service import RESTORE_NO_LABEL_MESSAGE, backup_service, restore_label
 from app.services.storage_service import storage_service
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -51,6 +52,8 @@ def restore_backup(backup_id: int, db: Session = Depends(get_db)):
             status_code=400,
             detail="Can only restore from successful backups",
         )
+    if restore_label(record) is None:
+        raise HTTPException(status_code=409, detail=RESTORE_NO_LABEL_MESSAGE)
 
     backup_service.restore_backup(backup_id)
     return {"message": f"Restore initiated from backup #{backup_id}"}
@@ -108,7 +111,11 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
         r[0] for r in db.query(BackupRecord.storage_path)
         .filter(
             (BackupRecord.job_id == job.id)
-            | (BackupRecord.job_id.is_(None) & (BackupRecord.job_name == job.name)),
+            | (
+                BackupRecord.job_id.is_(None)
+                & (BackupRecord.job_name == job.name)
+                & (BackupRecord.storage_id == storage.id)
+            ),
             BackupRecord.storage_path.isnot(None),
         )
         .all()
@@ -142,6 +149,8 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
             job_id=job.id,
             job_name=job.name,
             storage_id=storage.id,
+            label_key=job.label_key or settings.DOCKER_LABEL_KEY,
+            label_value=job.label_value or job.name,
             status="success",
             size_bytes=f.get("size"),
             duration_seconds=None,

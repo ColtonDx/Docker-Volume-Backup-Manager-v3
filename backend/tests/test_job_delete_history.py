@@ -55,9 +55,10 @@ def seeded(client):
     )
     db.add(storage)
     db.commit()
+    # A custom label, so a restore that guessed from the job name would miss.
     job = BackupJob(
         name=f"del-job-{n}", storage_id=storage.id,
-        label_key="dvbm.job", label_value=f"del-job-{n}",
+        label_key="custom.backup", label_value=f"custom-{n}",
     )
     db.add(job)
     db.commit()
@@ -82,7 +83,7 @@ def seeded(client):
         record_ids.append(rec.id)
 
     info = {"job_id": job.id, "job_name": job.name, "storage_id": storage.id,
-            "record_ids": record_ids}
+            "label": ("custom.backup", f"custom-{n}"), "record_ids": record_ids}
     try:
         yield info
     finally:
@@ -90,6 +91,13 @@ def seeded(client):
             synchronize_session=False
         )
         db.query(BackupJob).filter(BackupJob.id == info["job_id"]).delete(
+            synchronize_session=False
+        )
+        db.commit()
+        db.query(BackupRecord).filter(BackupRecord.storage_id == info["storage_id"]).delete(
+            synchronize_session=False
+        )
+        db.query(BackupJob).filter(BackupJob.storage_id == info["storage_id"]).delete(
             synchronize_session=False
         )
         db.commit()
@@ -107,7 +115,9 @@ def _records(ids):
     db = SessionLocal()
     try:
         return [
-            {"id": r.id, "job_id": r.job_id, "job_name": r.job_name, "storage_id": r.storage_id}
+            {"id": r.id, "job_id": r.job_id, "job_name": r.job_name, "storage_id": r.storage_id,
+             "label": (r.label_key, r.label_value), "status": r.status,
+             "error_message": r.error_message}
             for r in db.query(BackupRecord).filter(BackupRecord.id.in_(ids)).order_by(BackupRecord.id)
         ]
     finally:
@@ -130,6 +140,7 @@ def test_delete_job_with_records_keeps_history(client, seeded):
         assert row["job_id"] is None
         assert row["job_name"] == seeded["job_name"]
         assert row["storage_id"] == seeded["storage_id"]
+        assert row["label"] == seeded["label"]
 
 
 def test_delete_job_detaches_even_without_fk_enforcement(client, seeded):
@@ -194,6 +205,59 @@ def test_restore_of_deleted_job_record_uses_record_storage(client, seeded):
     )]
 
 
+def test_restore_of_deleted_job_uses_stored_custom_label(client, seeded):
+    """With the job gone, the restore stops containers by the label stored on
+    the record, not by a guess from the job name."""
+    from app.services.backup_service import backup_service
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+
+    looked_up = []
+
+    def fake_find(key, value):
+        looked_up.append((key, value))
+        raise RuntimeError("stop here")
+
+    with patch("app.services.storage_service.storage_service.download"), \
+         patch("app.services.docker_service.docker_service.find_containers_by_label", fake_find), \
+         patch("app.services.docker_service.docker_service.stop_containers") as stop, \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_restore(seeded["record_ids"][0])
+
+    assert looked_up == [seeded["label"]]
+    stop.assert_not_called()
+
+
+def test_restore_of_detached_record_without_label_is_refused(client, seeded):
+    """No stored label and no job: refuse rather than guess the containers."""
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    rid = seeded["record_ids"][0]
+    db = SessionLocal()
+    rec = db.get(BackupRecord, rid)
+    rec.label_key = None
+    rec.label_value = None
+    db.commit()
+    db.close()
+
+    with patch("app.routers.backups.backup_service.restore_backup") as restore:
+        res = client.post(f"/api/backups/{rid}/restore")
+    assert res.status_code == 409
+    assert "cannot be restored safely" in res.json()["detail"]
+    restore.assert_not_called()
+
+    # The worker refuses too, before downloading or touching any container.
+    with patch("app.services.storage_service.storage_service.download") as download, \
+         patch("app.services.docker_service.docker_service.find_containers_by_label") as find, \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_restore(rid)
+    download.assert_not_called()
+    find.assert_not_called()
+
+
 def test_delete_job_with_running_record_is_refused(client, seeded):
     from app.database import SessionLocal
     from app.models import BackupRecord
@@ -238,6 +302,201 @@ def test_delete_job_while_worker_active_is_refused(client, seeded):
     assert res.status_code == 409
 
 
+# ----------------------------------------------------------------------
+# A run's record is created by the parent and found by id
+# ----------------------------------------------------------------------
+
+class _FakeProcess:
+    def __init__(self, exitcode):
+        self.exitcode = exitcode
+
+    def start(self):
+        pass
+
+    def join(self, timeout=None):
+        pass
+
+    def is_alive(self):
+        return False
+
+
+def _fake_ctx(exitcode, calls, before_exit=None):
+    class _Ctx:
+        def Process(self, target, args, daemon):  # noqa: N802 - mirrors multiprocessing
+            calls.append(args)
+            if before_exit:
+                before_exit(args)
+            return _FakeProcess(exitcode)
+    return _Ctx()
+
+
+def test_parent_creates_running_record_and_passes_its_id(client, seeded):
+    from app.services.backup_service import backup_service
+
+    calls = []
+    with patch("app.services.backup_service.multiprocessing.get_context",
+               return_value=_fake_ctx(0, calls)):
+        backup_service._run_with_timeout(seeded["job_id"], kind="backup")
+
+    assert len(calls) == 1
+    job_id, record_id = calls[0]
+    assert job_id == seeded["job_id"]
+    seeded["record_ids"].append(record_id)
+    (row,) = _records([record_id])
+    assert row["status"] == "running"  # the (fake) worker never finished it
+    assert row["job_name"] == seeded["job_name"]
+    assert row["storage_id"] == seeded["storage_id"]
+    assert row["label"] == seeded["label"]
+
+
+def test_crashed_worker_record_is_marked_after_job_was_deleted(client, seeded):
+    """The job is deleted (record detached) while the worker runs; the parent
+    must still mark this run's record failed and restart its containers."""
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord
+    from app.services.backup_service import backup_service
+
+    def delete_job_mid_run(args):
+        # What delete_job does, bypassing its in-flight check to model the race.
+        db = SessionLocal()
+        db.query(BackupRecord).filter(BackupRecord.job_id == args[0]).update(
+            {BackupRecord.job_id: None}, synchronize_session=False
+        )
+        db.query(BackupJob).filter(BackupJob.id == args[0]).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+    calls = []
+    with patch("app.services.backup_service.multiprocessing.get_context",
+               return_value=_fake_ctx(1, calls, delete_job_mid_run)), \
+         patch.object(backup_service, "_restart_recorded_containers") as restart, \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._run_with_timeout(seeded["job_id"], kind="backup")
+
+    record_id = calls[0][1]
+    seeded["record_ids"].append(record_id)
+    (row,) = _records([record_id])
+    assert row["job_id"] is None
+    assert row["status"] == "error"
+    assert "exited abnormally" in row["error_message"]
+    restart.assert_called_once()
+
+
+def test_worker_marks_parent_record_failed_if_job_is_gone(client, seeded):
+    from app.database import SessionLocal
+    from app.models import BackupJob
+    from app.services.backup_service import backup_service
+
+    db = SessionLocal()
+    job = db.get(BackupJob, seeded["job_id"])
+    record_id = backup_service._create_running_record(db, job).id
+    db.close()
+    seeded["record_ids"].append(record_id)
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 409  # record running
+
+    db = SessionLocal()
+    db.query(BackupJob).filter(BackupJob.id == seeded["job_id"]).delete(synchronize_session=False)
+    db.commit()
+    db.close()
+
+    backup_service._run_backup(seeded["job_id"], record_id)
+    (row,) = _records([record_id])
+    assert row["status"] == "error"
+    assert "deleted" in row["error_message"]
+
+
+# ----------------------------------------------------------------------
+# Storage deletion and import with kept history
+# ----------------------------------------------------------------------
+
+def test_delete_storage_used_by_job_is_refused(client, seeded):
+    res = client.delete(f"/api/storages/{seeded['storage_id']}")
+    assert res.status_code == 409
+    assert seeded["job_name"] in res.json()["detail"]
+
+
+def test_delete_storage_with_kept_history_is_refused(client, seeded):
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+
+    res = client.delete(f"/api/storages/{seeded['storage_id']}")
+    assert res.status_code == 409
+    assert "3 recorded backup(s)" in res.json()["detail"]
+
+    # Once the kept records are deleted, the backend can go.
+    with patch("app.services.storage_service.storage_service.delete_remote"):
+        for rid in seeded["record_ids"]:
+            assert client.delete(f"/api/backups/{rid}").status_code == 204
+    assert client.delete(f"/api/storages/{seeded['storage_id']}").status_code == 204
+
+
+def _import_with_files(client, job_id, paths):
+    files = [{"path": p, "name": p.rsplit("/", 1)[-1], "size": 10} for p in paths]
+    with patch("app.services.storage_service.storage_service.list_files", return_value=files):
+        res = client.post(f"/api/backups/import?job_id={job_id}")
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_import_skips_kept_archives_of_same_job_on_same_storage(client, seeded):
+    from app.database import SessionLocal
+    from app.models import BackupJob
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    db = SessionLocal()
+    job = BackupJob(name=seeded["job_name"], storage_id=seeded["storage_id"],
+                    label_key="dvbm.job", label_value="")
+    db.add(job)
+    db.commit()
+    new_id = job.id
+    db.close()
+
+    paths = [f"/local-backups/{seeded['job_name']}_0.tar.gz"]
+    out = _import_with_files(client, new_id, paths)
+    assert (out["imported"], out["skipped"]) == (0, 1)
+
+
+def test_import_on_other_storage_is_not_deduped_against_kept_history(client, seeded):
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord, StorageBackend
+
+    assert client.delete(f"/api/jobs/{seeded['job_id']}").status_code == 204
+    db = SessionLocal()
+    other = StorageBackend(name=f"other-{seeded['job_id']}", type="localfs",
+                           config_json=json.dumps({"path": "/local-backups"}))
+    db.add(other)
+    db.commit()
+    job = BackupJob(name=seeded["job_name"], storage_id=other.id,
+                    label_key="dvbm.job", label_value="")
+    db.add(job)
+    db.commit()
+    new_id, other_id = job.id, other.id
+    db.close()
+
+    try:
+        paths = [f"/local-backups/{seeded['job_name']}_0.tar.gz"]
+        out = _import_with_files(client, new_id, paths)
+        assert (out["imported"], out["skipped"]) == (1, 0)
+        db = SessionLocal()
+        rec = db.query(BackupRecord).filter(BackupRecord.job_id == new_id).one()
+        assert (rec.storage_id, rec.label_key, rec.label_value) == (
+            other_id, "dvbm.job", seeded["job_name"]
+        )
+        db.close()
+    finally:
+        db = SessionLocal()
+        db.query(BackupRecord).filter(BackupRecord.job_id == new_id).delete(
+            synchronize_session=False
+        )
+        db.query(BackupJob).filter(BackupJob.id == new_id).delete(synchronize_session=False)
+        db.commit()
+        db.query(StorageBackend).filter(StorageBackend.id == other_id).delete(
+            synchronize_session=False
+        )
+        db.commit()
+        db.close()
+
+
 def test_new_records_store_job_name_and_storage(client, seeded):
     """_run_backup fills job_name/storage_id on the record it creates."""
     from app.database import SessionLocal
@@ -262,6 +521,7 @@ def test_new_records_store_job_name_and_storage(client, seeded):
         assert rec.status == "error"  # no matching containers
         assert rec.job_name == seeded["job_name"]
         assert rec.storage_id == seeded["storage_id"]
+        assert (rec.label_key, rec.label_value) == seeded["label"]
     finally:
         db.close()
 
@@ -330,11 +590,11 @@ def _make_old_db(path):
     conn.execute("INSERT INTO storage_backends (id, name, type, config_json) VALUES (2, 's2', 'localfs', '{}')")
     conn.execute(
         "INSERT INTO backup_jobs (id, name, label_key, label_value, storage_id, enabled) "
-        "VALUES (1, 'web', 'dvbm.job', 'web', 1, 1)"
+        "VALUES (1, 'web', 'dvbm.job', '', 1, 1)"  # empty value: the job name is used
     )
     conn.execute(
         "INSERT INTO backup_jobs (id, name, label_key, label_value, storage_id, enabled) "
-        "VALUES (2, 'db', 'dvbm.job', 'db', 2, 1)"
+        "VALUES (2, 'db', 'custom.key', 'db-custom', 2, 1)"
     )
     rows = [
         (1, 1, "success", 111, "/b/web_1.tar.gz", "2026-01-01 01:00:00", '["c1"]', '["v1"]'),
@@ -352,6 +612,17 @@ def _make_old_db(path):
     conn.commit()
     conn.close()
     return rows
+
+
+_LINK_COLS = "id, job_id, job_name, storage_id, label_key, label_value"
+
+
+def _linked(path):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(f"SELECT {_LINK_COLS} FROM backup_records ORDER BY id").fetchall()
+    finally:
+        conn.close()
 
 
 def _dump_records(path):
@@ -391,15 +662,12 @@ def test_migration_preserves_rows_on_old_schema(tmp_path):
         indexes = {r[1] for r in conn.execute("PRAGMA index_list(backup_records)")}
         assert {"ix_backup_records_job_id", "ix_backup_records_started_at"} <= indexes
 
-        linked = conn.execute(
-            "SELECT id, job_id, job_name, storage_id FROM backup_records ORDER BY id"
-        ).fetchall()
-        assert linked == [
-            (1, 1, "web", 1),
-            (2, 1, "web", 1),
-            (3, 2, "db", 2),
-            (4, 2, "db", 2),
-            (5, None, None, None),  # orphan kept, now detached
+        assert _linked(str(path)) == [
+            (1, 1, "web", 1, "dvbm.job", "web"),
+            (2, 1, "web", 1, "dvbm.job", "web"),
+            (3, 2, "db", 2, "custom.key", "db-custom"),
+            (4, 2, "db", 2, "custom.key", "db-custom"),
+            (5, None, None, None, None, None),  # orphan kept, now detached
         ]
 
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -427,13 +695,35 @@ def test_migration_is_idempotent(tmp_path):
     eng = _fk_engine(str(path))
     with eng.connect() as conn:
         _m005_keep_history_on_job_delete(conn)
-        first = _dump_records(str(path))
+        first = (_dump_records(str(path)), _linked(str(path)))
         _m005_keep_history_on_job_delete(conn)
     eng.dispose()
-    assert _dump_records(str(path)) == first
+    assert (_dump_records(str(path)), _linked(str(path))) == first
+    assert first[1][2] == (3, 2, "db", 2, "custom.key", "db-custom")
 
 
-def test_migration_failure_leaves_old_table_intact(tmp_path):
+def _assert_old_table_intact(path, before):
+    assert _dump_records(path) == before
+    conn = sqlite3.connect(path)
+    try:
+        cols = {r[1]: r for r in conn.execute("PRAGMA table_info(backup_records)")}
+        assert "job_name" not in cols and "label_key" not in cols
+        assert cols["job_id"][3] == 1, "job_id is no longer NOT NULL: the old table is gone"
+        assert conn.execute(
+            "SELECT job_id FROM backup_records ORDER BY id"
+        ).fetchall() == [(1,), (1,), (2,), (2,), (99,)]
+        assert 5 not in {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+        assert conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'backup_records__m005'"
+        ).fetchone()[0] == 0
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(backup_records)")}
+        assert {"ix_backup_records_job_id", "ix_backup_records_started_at"} <= indexes
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0  # fresh conn default
+    finally:
+        conn.close()
+
+
+def test_migration_failure_during_copy_leaves_old_table_intact(tmp_path):
     from app import database
 
     path = tmp_path / "old.db"
@@ -441,26 +731,52 @@ def test_migration_failure_leaves_old_table_intact(tmp_path):
     before = _dump_records(str(path))
 
     eng = _fk_engine(str(path))
-    broken = database._M005_BACKUP_RECORDS_DDL.replace("volumes_backed_up TEXT,", "volumes_backed_up TEXT, bogus,")
-    broken = broken.replace("bogus,", "bogus INTEGER NOT NULL,")  # INSERT will fail on NULL
+    # An extra NOT NULL column the copy does not fill: the INSERT fails.
+    broken = database._M005_BACKUP_RECORDS_DDL.replace(
+        "volumes_backed_up TEXT,", "volumes_backed_up TEXT, bogus INTEGER NOT NULL,"
+    )
     with patch.object(database, "_M005_BACKUP_RECORDS_DDL", broken):
         with pytest.raises(Exception):
             database._run_migrations(eng)
     eng.dispose()
 
+    _assert_old_table_intact(str(path), before)
+
+
+def test_migration_failure_after_drop_and_rename_rolls_back(tmp_path):
+    """A failure after the old table was dropped and the new one renamed into
+    place (here: recreating an index) must still restore the old table."""
+    from app import database
+
+    path = tmp_path / "old.db"
+    _make_old_db(str(path))
+    before = _dump_records(str(path))
+
+    real_extras = database._m005_saved_extras
+
+    def extras_with_bad_index(cur):
+        return real_extras(cur) + [
+            "CREATE INDEX ix_bad ON backup_records (no_such_column)"
+        ]
+
+    eng = _fk_engine(str(path))
+    with patch.object(database, "_m005_saved_extras", extras_with_bad_index):
+        with pytest.raises(Exception, match="no_such_column"):
+            database._run_migrations(eng)
+
+    # The connection the migration used must have foreign keys back on.
+    with eng.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    eng.dispose()
+
+    _assert_old_table_intact(str(path), before)
+
+    # And a later start, without the fault, completes the migration.
+    eng = _fk_engine(str(path))
+    database._run_migrations(eng)
+    eng.dispose()
     assert _dump_records(str(path)) == before
-    conn = sqlite3.connect(str(path))
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(backup_records)")}
-        assert "job_name" not in cols
-        assert 5 not in {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
-        assert conn.execute(
-            "SELECT count(*) FROM sqlite_master WHERE name = 'backup_records__m005'"
-        ).fetchone()[0] == 0
-        indexes = {r[1] for r in conn.execute("PRAGMA index_list(backup_records)")}
-        assert "ix_backup_records_job_id" in indexes
-    finally:
-        conn.close()
+    assert _linked(str(path))[0] == (1, 1, "web", 1, "dvbm.job", "web")
 
 
 def test_fresh_schema_needs_no_rebuild(tmp_path):

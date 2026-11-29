@@ -396,7 +396,7 @@ def test_terminated_worker_still_restarts_containers(
     db.commit()
     record_id = record.id
 
-    backup_service._mark_incomplete(job.id, "backup", "Job timed out after 1s")
+    backup_service._mark_backup_incomplete(record_id, "Job timed out after 1s")
 
     db.expire_all()
     updated = db.get(BackupRecord, record_id)
@@ -404,6 +404,47 @@ def test_terminated_worker_still_restarts_containers(
     assert env.container_status(container) == "running", (
         "containers were left stopped after the worker process was terminated"
     )
+
+
+def test_killed_worker_record_is_found_after_job_delete(
+    env, make_storage, make_job, localfs_config, db
+):
+    """A run's record is found by id even if its job was deleted mid-run.
+
+    Deleting the job detaches the in-flight record (job_id NULL); the parent
+    must still mark it failed and restart the containers it stopped.
+    """
+    from datetime import datetime, timezone
+
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    job_name = f"killed-del-{env.run_id}"
+    vol = env.create_volume("killed-del-vol", {"f.txt": "data"})
+    container = env.create_workload(
+        "killed-del-app", volumes={vol: "/data"}, labels={LABEL_KEY: job_name}
+    )
+    storage = make_storage(f"killed-del-store-{env.run_id}", "localfs", localfs_config)
+    job = make_job(job_name, storage, LABEL_KEY, job_name)
+
+    container.stop(timeout=10)
+    record = BackupRecord(
+        job_id=None,  # detached: the job was deleted while the worker ran
+        job_name=job_name,
+        status="running",
+        started_at=datetime.now(timezone.utc),
+        containers_stopped=json.dumps([container.name]),
+    )
+    db.add(record)
+    db.commit()
+    record_id = record.id
+    assert job.id  # job row exists only for cleanup bookkeeping
+
+    backup_service._mark_backup_incomplete(record_id, "Job timed out after 1s")
+
+    db.expire_all()
+    assert db.get(BackupRecord, record_id).status == "error"
+    assert env.container_status(container) == "running"
 
 
 def test_imported_backup_without_a_volume_list_still_restores(

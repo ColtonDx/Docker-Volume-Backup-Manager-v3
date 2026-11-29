@@ -129,9 +129,13 @@ Update an existing backup job. All fields are optional (partial update).
 ### `DELETE /jobs/{job_id}`
 
 Delete a backup job. Its backup history is kept: the job's backup records are
-detached (`job_id` becomes `null`) but keep the job's name and the storage
-backend they were written to, so they are still listed by `GET /backups` and
-can still be restored or deleted.
+detached (`job_id` becomes `null`) but keep the job's name, its container label
+and the storage backend they were written to, so they are still listed by
+`GET /backups` and can still be restored or deleted.
+
+Kept records are no longer pruned by a retention policy (retention runs per
+job). Delete them by hand on the Restore page (`DELETE /backups/{backup_id}`)
+when they are no longer needed.
 
 **Response `204`:** No content  
 **Response `404`:** Job not found  
@@ -329,7 +333,9 @@ Update a storage backend. All fields optional.
 Delete a storage backend.
 
 **Response `204`:** No content  
-**Response `404`:** Not found
+**Response `404`:** Not found  
+**Response `409`:** A job still uses the backend, or recorded backups (including
+those kept from deleted jobs) are still stored on it
 
 ---
 
@@ -451,7 +457,9 @@ Restore volumes from a backup record. Only works on `status = "success"` records
 ```
 
 **Response `400`:** Not a successful backup  
-**Response `404`:** Not found
+**Response `404`:** Not found  
+**Response `409`:** The backup's job was deleted and the record has no stored
+container label, so the containers to stop cannot be determined safely
 
 ---
 

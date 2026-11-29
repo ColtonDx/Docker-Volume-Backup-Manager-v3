@@ -120,12 +120,17 @@ def test_restore_after_job_is_deleted(env, make_storage, make_job, localfs_confi
     from app.routers.jobs import delete_job
 
     job_name = f"deleted-{env.run_id}"
+    # A label value that differs from the job name: a restore that guessed the
+    # label from the name would leave this container running during the import.
+    label_value = f"custom-{env.run_id}"
     original = {"keep.txt": "still here\n", "sub/file.bin": "y" * 2048}
     volume = env.create_volume("del-vol", original)
-    env.create_workload("del-app", volumes={volume: "/data"}, labels={LABEL_KEY: job_name})
+    container = env.create_workload(
+        "del-app", volumes={volume: "/data"}, labels={LABEL_KEY: label_value}
+    )
 
     storage = make_storage(f"store-del-{env.run_id}", "localfs", localfs_config)
-    job = make_job(job_name, storage, LABEL_KEY, job_name)
+    job = make_job(job_name, storage, LABEL_KEY, label_value)
 
     record = run_backup(job.id)
     assert record.status == "success", f"backup failed: {record.error_message}"
@@ -144,6 +149,7 @@ def test_restore_after_job_is_deleted(env, make_storage, make_job, localfs_confi
         assert kept.job_id is None
         assert kept.job_name == job_name
         assert kept.storage_id == storage.id
+        assert (kept.label_key, kept.label_value) == (LABEL_KEY, label_value)
     finally:
         session.close()
 
@@ -155,9 +161,26 @@ def test_restore_after_job_is_deleted(env, make_storage, make_job, localfs_confi
     )
     assert env.read_volume(volume) == {}
 
-    run_restore(record.id)
+    from unittest.mock import patch
 
+    from app.services.docker_service import docker_service
+
+    stopped_during_restore: list[str] = []
+    real_stop = docker_service.stop_containers
+
+    def spy_stop(ids):
+        result = real_stop(ids)
+        stopped_during_restore.extend(ids)
+        return result
+
+    with patch.object(docker_service, "stop_containers", spy_stop):
+        run_restore(record.id)
+
+    assert container.short_id in stopped_during_restore, (
+        "the restore did not stop the container using the volume"
+    )
     assert env.read_volume(volume) == original
+    assert env.container_status(container) == "running", "container was not restarted"
 
 
 @pytest.mark.parametrize("config_fixture,storage_type", BACKENDS)
