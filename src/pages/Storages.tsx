@@ -21,6 +21,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { fetchStorages, createStorage, updateStorage, deleteStorage, testStorage, fetchRcloneRemotes } from "@/api";
+import { storageBackupConflictCount } from "@/lib/storageDelete";
 import type { StorageBackend, StorageBackendConfig } from "@/api/types";
 
 const typeIcons: Record<string, typeof FolderOpen> = {
@@ -54,6 +55,8 @@ export default function Storages() {
   const queryClient = useQueryClient();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [deleteId, setDeleteId] = useState<number | null>(null);
+  // Set when a delete was refused because restorable backups are stored there.
+  const [forceDelete, setForceDelete] = useState<{ id: number; count: number } | null>(null);
   const [editing, setEditing] = useState<StorageBackend | null>(null);
   const [form, setForm] = useState({ name: "", type: "localfs", config: defaultConfig("localfs") });
 
@@ -77,9 +80,20 @@ export default function Storages() {
     onError: (err: Error) => toast.error(err.message),
   });
   const deleteMut = useMutation({
-    mutationFn: deleteStorage,
-    onSuccess: () => { toast.success("Storage deleted"); invalidate(); },
-    onError: (err: Error) => toast.error(err.message),
+    mutationFn: ({ id, force }: { id: number; force: boolean }) => deleteStorage(id, force),
+    onSuccess: () => {
+      toast.success("Storage deleted");
+      invalidate();
+      queryClient.invalidateQueries({ queryKey: ["backups"] });
+    },
+    onError: (err: Error, { id, force }) => {
+      const count = force ? null : storageBackupConflictCount(err);
+      if (count !== null) {
+        setForceDelete({ id, count });
+      } else {
+        toast.error(err.message);
+      }
+    },
   });
   const testMut = useMutation({
     mutationFn: testStorage,
@@ -279,7 +293,23 @@ export default function Storages() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { if (deleteId) { deleteMut.mutate(deleteId); setDeleteId(null); } }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Delete</AlertDialogAction>
+            <AlertDialogAction onClick={() => { if (deleteId) { deleteMut.mutate({ id: deleteId, force: false }); setDeleteId(null); } }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Second confirm: restorable backups are still stored on this backend */}
+      <AlertDialog open={forceDelete !== null} onOpenChange={(open) => !open && setForceDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Backups Are Stored on This Backend</AlertDialogTitle>
+            <AlertDialogDescription>
+              {forceDelete?.count} backup{forceDelete?.count === 1 ? "" : "s"} on this storage will no longer be restorable from DVBM; the archives themselves are not deleted. They stay listed in history. To remove them cleanly instead, cancel and delete them on the Restore page first.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { if (forceDelete) { deleteMut.mutate({ id: forceDelete.id, force: true }); setForceDelete(null); } }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Delete Anyway</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

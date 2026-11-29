@@ -7,10 +7,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
+from app.config import settings
 from app.database import get_db
 from app.models import BackupJob, BackupRecord, LogEntry
 from app.schemas import BackupRecordOut
-from app.services.backup_service import backup_service
+from app.services.backup_service import (
+    RESTORE_NO_LABEL_MESSAGE,
+    STORAGE_GONE_MESSAGE,
+    backup_service,
+    restore_label,
+)
 from app.services.storage_service import storage_service
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -51,33 +57,49 @@ def restore_backup(backup_id: int, db: Session = Depends(get_db)):
             status_code=400,
             detail="Can only restore from successful backups",
         )
+    if restore_label(record) is None:
+        raise HTTPException(status_code=409, detail=RESTORE_NO_LABEL_MESSAGE)
+    if record.storage_path and record.storage is None:
+        raise HTTPException(status_code=409, detail=STORAGE_GONE_MESSAGE)
 
     backup_service.restore_backup(backup_id)
     return {"message": f"Restore initiated from backup #{backup_id}"}
 
 
-@router.delete("/{backup_id}", status_code=204)
+@router.delete("/{backup_id}")
 def delete_backup(backup_id: int, db: Session = Depends(get_db)):
+    """Delete a backup record and, where its storage backend still exists, its archive.
+
+    Returns whether the archive was deleted, and whether it was left in place
+    because its storage backend no longer exists.
+    """
     record = db.get(BackupRecord, backup_id)
     if not record:
         raise HTTPException(status_code=404, detail="Backup record not found")
 
     # Attempt to delete the file from its storage backend before removing the DB record.
     # If the storage delete fails we abort so the user can investigate (record stays intact).
+    archive_deleted = False
+    storage_missing = False
     if record.storage_path:
-        job = record.job  # lazy-joined relationship
-        if job and job.storage:
-            config = json.loads(job.storage.config_json or "{}")
+        # The record's own storage is where the archive was written. If that
+        # backend has been deleted the archive cannot be reached from here.
+        storage = record.storage
+        storage_missing = storage is None
+        if storage:
+            config = json.loads(storage.config_json or "{}")
             try:
-                storage_service.delete_remote(job.storage.type, config, record.storage_path)
+                storage_service.delete_remote(storage.type, config, record.storage_path)
             except Exception as exc:
                 raise HTTPException(
                     status_code=500,
                     detail=f"Failed to delete file from storage: {exc}",
                 )
+            archive_deleted = True
 
     db.delete(record)
     db.commit()
+    return {"archive_deleted": archive_deleted, "storage_missing": storage_missing}
 
 
 @router.post("/import")
@@ -99,9 +121,19 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Failed to list files: {exc}")
 
     # Get existing storage_paths to avoid duplicates
+    # Include records kept from a deleted job of the same name, so re-creating
+    # a job does not import its archives a second time.
     existing_paths = set(
         r[0] for r in db.query(BackupRecord.storage_path)
-        .filter(BackupRecord.job_id == job.id, BackupRecord.storage_path.isnot(None))
+        .filter(
+            (BackupRecord.job_id == job.id)
+            | (
+                BackupRecord.job_id.is_(None)
+                & (BackupRecord.job_name == job.name)
+                & (BackupRecord.storage_id == storage.id)
+            ),
+            BackupRecord.storage_path.isnot(None),
+        )
         .all()
     )
 
@@ -131,6 +163,10 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
 
         record = BackupRecord(
             job_id=job.id,
+            job_name=job.name,
+            storage_id=storage.id,
+            label_key=job.label_key or settings.DOCKER_LABEL_KEY,
+            label_value=job.label_value or job.name,
             status="success",
             size_bytes=f.get("size"),
             duration_seconds=None,

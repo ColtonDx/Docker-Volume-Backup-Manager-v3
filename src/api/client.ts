@@ -1,5 +1,25 @@
 const BASE_URL = "/api";
 
+/** An error response from the API. `detail` is the response's `detail` field,
+ * which is usually a string but may be an object with a `message`. */
+export class ApiError extends Error {
+  status: number;
+  detail: unknown;
+
+  constructor(status: number, detail: unknown) {
+    const message =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string"
+          ? (detail as { message: string }).message
+          : `Request failed: ${status}`;
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
 let _token: string | null = sessionStorage.getItem("dvbm_token");
 
 export function setToken(token: string | null) {
@@ -46,7 +66,7 @@ async function request<T>(
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `Request failed: ${res.status}`);
+    throw new ApiError(res.status, body.detail || `Request failed: ${res.status}`);
   }
 
   return res.json();

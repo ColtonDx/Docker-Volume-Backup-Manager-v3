@@ -149,7 +149,7 @@ def _recover_interrupted_jobs() -> None:
                 record.error_message = "Interrupted by application restart"
                 record.completed_at = datetime.now(timezone.utc)
 
-                job_name = record.job.name if record.job else "unknown"
+                job_name = record.display_job_name or "unknown"
                 try:
                     names = json.loads(record.containers_stopped or "[]")
                 except (json.JSONDecodeError, TypeError):

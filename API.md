@@ -128,10 +128,18 @@ Update an existing backup job. All fields are optional (partial update).
 
 ### `DELETE /jobs/{job_id}`
 
-Delete a backup job.
+Delete a backup job. Its backup history is kept: the job's backup records are
+detached (`job_id` becomes `null`) but keep the job's name, its container label
+and the storage backend they were written to, so they are still listed by
+`GET /backups` and can still be restored or deleted.
+
+Kept records are no longer pruned by a retention policy (retention runs per
+job). Delete them by hand on the Restore page (`DELETE /backups/{backup_id}`)
+when they are no longer needed.
 
 **Response `204`:** No content  
-**Response `404`:** Job not found
+**Response `404`:** Job not found  
+**Response `409`:** The job has a backup running or queued; wait for it to finish
 
 ---
 
@@ -322,10 +330,33 @@ Update a storage backend. All fields optional.
 
 ### `DELETE /storages/{storage_id}`
 
-Delete a storage backend.
+Delete a storage backend. Backup records that pointed at it are detached
+(`storage_id` set to `null`); they stay in history.
+
+**Query params:**
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `force` | bool | Delete even though restorable backups are stored on it (default `false`) |
+
+Restorable backups are records with status `success` or `warning` and a
+`storage_path`. With `force=true` they stay listed in history but can no longer
+be restored from DVBM; the archives themselves are not deleted.
 
 **Response `204`:** No content  
-**Response `404`:** Not found
+**Response `404`:** Not found  
+**Response `409`:** A job still uses the backend (`detail` is a message string;
+`force` does not override this), or, without `force`, restorable backups are
+stored on it:
+```json
+{
+  "detail": {
+    "code": "storage_has_backups",
+    "backup_count": 3,
+    "message": "Storage backend 'nas' holds 3 recorded backup(s). ..."
+  }
+}
+```
 
 ---
 
@@ -447,16 +478,33 @@ Restore volumes from a backup record. Only works on `status = "success"` records
 ```
 
 **Response `400`:** Not a successful backup  
-**Response `404`:** Not found
+**Response `404`:** Not found  
+**Response `409`:** The backup's job was deleted and the record has no stored
+container label, so the containers to stop cannot be determined safely; or the
+storage backend the archive was written to has been deleted
+
+A restore stops the containers matching the job's label (or, once the job is
+deleted, the label stored on the record) plus any running containers the backup
+itself stopped (`containers_stopped`), and restarts them afterwards.
 
 ---
 
 ### `DELETE /backups/{backup_id}`
 
-Delete a backup record (does not delete the file from storage).
+Delete a backup record and its archive on the storage backend. If the remote
+delete fails, the record is kept and `500` is returned. If the record's storage
+backend has been deleted, only the record is removed and the archive is left
+where it is.
 
-**Response `204`:** No content  
-**Response `404`:** Not found
+**Response `200`:**
+```json
+{ "archive_deleted": true, "storage_missing": false }
+```
+`archive_deleted` is `false` when there was no archive (e.g. a failed backup) or
+its storage backend no longer exists (`storage_missing: true`).
+
+**Response `404`:** Not found  
+**Response `500`:** The remote delete failed; the record is kept
 
 ---
 
@@ -738,8 +786,8 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 | Field | Type | Description |
 |-------|------|-------------|
 | `id` | int | — |
-| `job_id` | int | — |
-| `job_name` | string | — |
+| `job_id` | int\|null | `null` once the job has been deleted |
+| `job_name` | string | The job's name (kept after the job is deleted) |
 | `status` | string | `success`, `error`, `warning`, `running` |
 | `size_bytes` | int\|null | Archive file size |
 | `duration_seconds` | float\|null | — |

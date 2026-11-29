@@ -121,8 +121,14 @@ export default function Restore() {
 
   const deleteMutation = useMutation({
     mutationFn: deleteBackup,
-    onSuccess: () => {
-      toast.success("Backup deleted from storage and records");
+    onSuccess: (res) => {
+      if (res?.storage_missing) {
+        toast.success("Removed from history; the archive was not deleted (its storage backend no longer exists)");
+      } else if (res?.archive_deleted) {
+        toast.success("Backup deleted from storage and records");
+      } else {
+        toast.success("Backup record removed");
+      }
       queryClient.invalidateQueries({ queryKey: ["backups"] });
       setDeleteId(null);
     },
@@ -349,7 +355,10 @@ export default function Restore() {
                         <div className="h-8 w-8 rounded-lg bg-secondary flex items-center justify-center">
                           <Database className="h-4 w-4 text-muted-foreground" />
                         </div>
-                        <span className="font-medium">{backup.job_name}</span>
+                        <span className="font-medium">{backup.job_name || "Unknown job"}</span>
+                        {backup.job_id === null && (
+                          <span className="text-xs text-muted-foreground">(job deleted)</span>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell>

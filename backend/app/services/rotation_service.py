@@ -75,10 +75,21 @@ class RotationService:
                 storage_errors = 0
                 for reason, rec in to_delete:
                     # Try to delete from storage
-                    if rec.storage_path and job.storage:
+                    # The record's own storage is where the archive was written;
+                    # the job's may have changed since.
+                    storage = rec.storage
+                    if rec.storage_path and storage is None:
+                        # Its storage backend was deleted: the archive cannot be
+                        # reached, so keep the row rather than silently orphan it.
+                        logger.warning(
+                            "Retention: keeping backup #%s, its storage backend no longer exists",
+                            rec.id,
+                        )
+                        continue
+                    if rec.storage_path and storage:
                         try:
-                            config = json.loads(job.storage.config_json or "{}")
-                            storage_service.delete_remote(job.storage.type, config, rec.storage_path)
+                            config = json.loads(storage.config_json or "{}")
+                            storage_service.delete_remote(storage.type, config, rec.storage_path)
                         except Exception as exc:
                             logger.warning("Failed to delete remote file %s: %s", rec.storage_path, exc)
                             storage_errors += 1

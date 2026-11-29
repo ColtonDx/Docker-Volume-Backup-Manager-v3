@@ -1,12 +1,12 @@
 import json
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.database import get_db
-from app.models import StorageBackend
+from app.models import BackupJob, BackupRecord, StorageBackend
 from app.schemas import StorageBackendCreate, StorageBackendOut, StorageBackendUpdate
 from app.services import rclone_config
 
@@ -73,10 +73,76 @@ def update_storage(storage_id: int, body: StorageBackendUpdate, db: Session = De
 
 
 @router.delete("/{storage_id}", status_code=204)
-def delete_storage(storage_id: int, db: Session = Depends(get_db)):
+def delete_storage(
+    storage_id: int,
+    force: bool = Query(False, description="Delete even if restorable backups are stored on it"),
+    db: Session = Depends(get_db),
+):
     storage = db.get(StorageBackend, storage_id)
     if not storage:
         raise HTTPException(status_code=404, detail="Storage backend not found")
+
+    job_names = [
+        name for (name,) in
+        db.query(BackupJob.name).filter(BackupJob.storage_id == storage.id).order_by(BackupJob.name)
+    ]
+    if job_names:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Storage backend '{storage.name}' is used by "
+                f"{len(job_names)} job(s): {', '.join(job_names)}. "
+                "Move those jobs to another storage backend or delete them first."
+            ),
+        )
+
+    # A running backup may still upload here; detaching its record now would
+    # leave it a "success" that cannot be restored. force does not override.
+    running = (
+        db.query(BackupRecord)
+        .filter(BackupRecord.storage_id == storage.id, BackupRecord.status == "running")
+        .count()
+    )
+    if running:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A backup is still running on storage backend '{storage.name}'; "
+                "wait for it to finish before deleting the backend."
+            ),
+        )
+
+    # Backups with an archive on this backend (including history kept from
+    # deleted jobs) can only be restored or deleted through it.
+    restorable = (
+        db.query(BackupRecord)
+        .filter(
+            BackupRecord.storage_id == storage.id,
+            BackupRecord.status.in_(["success", "warning"]),
+            BackupRecord.storage_path.isnot(None),
+        )
+        .count()
+    )
+    if restorable and not force:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "storage_has_backups",
+                "backup_count": restorable,
+                "message": (
+                    f"Storage backend '{storage.name}' holds {restorable} recorded "
+                    "backup(s). Delete them on the Restore page first, or delete the "
+                    "backend anyway (force=true): those backups stay in history but "
+                    "can no longer be restored from DVBM. The archives themselves "
+                    "are not deleted."
+                ),
+            },
+        )
+
+    # Detach every record from the backend (explicitly, whatever the FK pragma).
+    db.query(BackupRecord).filter(BackupRecord.storage_id == storage.id).update(
+        {BackupRecord.storage_id: None}, synchronize_session=False
+    )
     db.delete(storage)
     db.commit()
 

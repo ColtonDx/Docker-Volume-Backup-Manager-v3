@@ -70,6 +70,37 @@ def _verify_backups_enabled(db) -> bool:
         return str(row.value).strip().lower() not in ("false", "0", "no", "off")
 
 
+def restore_label(record) -> tuple[str, str] | None:
+    """The container label a restore of *record* must stop containers by.
+
+    While the job exists its current label is used, as before. Once the job is
+    deleted, the label stored on the record at backup time is used. Returns
+    None when the job is gone and the record has no stored label: guessing
+    (e.g. from the job name) could miss containers still using the volumes,
+    which the restore would then overwrite under them.
+    """
+    from app.config import settings
+
+    job = record.job
+    if job is not None:
+        return (job.label_key or settings.DOCKER_LABEL_KEY, job.label_value or job.name)
+    if record.label_key and record.label_value:
+        return (record.label_key, record.label_value)
+    return None
+
+
+STORAGE_GONE_MESSAGE = (
+    "The storage backend this backup was written to has been deleted, so it "
+    "cannot be restored from here."
+)
+
+RESTORE_NO_LABEL_MESSAGE = (
+    "This backup's job has been deleted and the backup does not record which "
+    "containers use its volumes, so it cannot be restored safely here. Re-create "
+    "the job with the same name and label, or restore the archive manually."
+)
+
+
 # ----------------------------------------------------------------------------
 # Subprocess entry points
 # ----------------------------------------------------------------------------
@@ -78,10 +109,10 @@ def _verify_backups_enabled(db) -> bool:
 # level so the spawn start method can import them by name. Each rebuilds its own
 # DB/Docker state from the fresh interpreter.
 
-def _run_backup_entry(job_id: int) -> None:
+def _run_backup_entry(job_id: int, record_id: int | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     from app.services.backup_service import backup_service
-    backup_service._run_backup(job_id)
+    backup_service._run_backup(job_id, record_id)
 
 
 def _run_restore_entry(backup_id: int) -> None:
@@ -101,12 +132,24 @@ class BackupService:
         self._semaphore = threading.Semaphore(settings.MAX_CONCURRENT_BACKUPS)
         # Tracks job IDs waiting for the semaphore (not yet running).
         self._queued: set[int] = set()
+        # Job IDs whose backup holds the semaphore (worker starting or running).
+        self._active: set[int] = set()
         self._queue_lock = threading.Lock()
 
     @property
     def queued_job_ids(self) -> frozenset[int]:
         with self._queue_lock:
             return frozenset(self._queued)
+
+    def job_activity(self, job_id: int) -> str | None:
+        """Return "running" or "queued" if this process has a backup in flight
+        for the job, else None."""
+        with self._queue_lock:
+            if job_id in self._active:
+                return "running"
+            if job_id in self._queued:
+                return "queued"
+        return None
 
     def run_backup(self, job_id: int) -> None:
         """Execute a backup for the given job. Runs in a background thread."""
@@ -128,7 +171,12 @@ class BackupService:
         with self._semaphore:
             with self._queue_lock:
                 self._queued.discard(job_id)
-            self._run_with_timeout(job_id, kind="backup")
+                self._active.add(job_id)
+            try:
+                self._run_with_timeout(job_id, kind="backup")
+            finally:
+                with self._queue_lock:
+                    self._active.discard(job_id)
 
     def _do_restore(self, backup_id: int) -> None:
         with self._semaphore:
@@ -148,12 +196,21 @@ class BackupService:
 
         # Resolve the timeout for this specific job
         timeout: int | None = None
+        record_id: int | None = None
         if kind == "backup":
             db = SessionLocal()
             try:
                 job = db.get(BackupJob, entity_id)
-                job_timeout = job.timeout_seconds if job else None
-                job_name = job.name if job else str(entity_id)
+                if job is None:
+                    logger.error("Backup job %d not found", entity_id)
+                    return
+                job_timeout = job.timeout_seconds
+                job_name = job.name
+                # Create this run's record here rather than in the worker, so
+                # the parent knows its id: if the worker has to be killed, the
+                # record is found by id even if the job was deleted (and the
+                # record detached from it) in the meantime.
+                record_id = self._create_running_record(db, job).id
             finally:
                 db.close()
 
@@ -170,8 +227,18 @@ class BackupService:
         # APScheduler, held locks — risks deadlocks in the child. spawn gives a
         # clean interpreter that rebuilds its own DB/Docker state.
         ctx = multiprocessing.get_context("spawn")
-        worker = ctx.Process(target=target, args=(entity_id,), daemon=True)
-        worker.start()
+        args = (entity_id, record_id) if kind == "backup" else (entity_id,)
+        worker = ctx.Process(target=target, args=args, daemon=True)
+        try:
+            worker.start()
+        except Exception as exc:
+            logger.error("%s job %s: could not start worker process: %s", kind, job_name, exc)
+            if kind == "backup":
+                # Never started, so it stopped nothing.
+                self._mark_backup_incomplete(
+                    record_id, f"Could not start worker process: {exc}", restart_containers=False
+                )
+            return
         worker.join(timeout)
 
         if worker.is_alive():
@@ -187,41 +254,77 @@ class BackupService:
             if worker.is_alive():
                 worker.kill()
                 worker.join()
-            self._mark_incomplete(entity_id, kind, f"Job timed out after {timeout}s")
+            if kind == "backup":
+                self._mark_backup_incomplete(record_id, f"Job timed out after {timeout}s")
         elif worker.exitcode not in (0, None):
             # Worker died abnormally (crash/OOM/kill) without recording a result.
             logger.error(
                 "%s job %s worker exited abnormally (code %s)",
                 kind, job_name, worker.exitcode,
             )
-            self._mark_incomplete(
-                entity_id, kind, f"Worker process exited abnormally (code {worker.exitcode})"
+            if kind == "backup":
+                self._mark_backup_incomplete(
+                    record_id, f"Worker process exited abnormally (code {worker.exitcode})"
+                )
+        elif kind == "backup":
+            # Exited normally; a worker that did its job has already moved the
+            # record out of 'running'. If it has not (for whatever reason), do
+            # not leave a phantom running record that blocks deleting the job.
+            self._mark_backup_incomplete(
+                record_id, "Worker ended without recording a result", restart_containers=False
             )
 
-    def _mark_incomplete(self, entity_id: int, kind: str, message: str) -> None:
-        """Mark a still-'running' record as failed when its worker did not finish."""
+    @staticmethod
+    def _create_running_record(db, job):
+        """Insert and return the 'running' record for a new backup of *job*."""
+        from app.config import settings
+        from app.models import BackupRecord
+
+        record = BackupRecord(
+            job_id=job.id,
+            job_name=job.name,
+            storage_id=job.storage_id,
+            # The effective label, so a restore after the job is deleted still
+            # stops the right containers.
+            label_key=job.label_key or settings.DOCKER_LABEL_KEY,
+            label_value=job.label_value or job.name,
+            status="running",
+            started_at=datetime.now(timezone.utc),
+        )
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+        return record
+
+    def _mark_backup_incomplete(
+        self, record_id: int | None, message: str, restart_containers: bool = True
+    ) -> None:
+        """Mark this run's record failed when its worker did not finish.
+
+        The record is looked up by its own id, not by job, so it is still found
+        if the job was deleted while the worker ran. restart_containers=False
+        when the worker exited on its own: its finally block already restarted
+        what it stopped, and restarting by recorded name could start containers
+        the user has stopped since.
+        """
         from app.database import SessionLocal
         from app.models import BackupRecord
         from app.services.notification_service import notification_service
 
+        if record_id is None:
+            return
         db = SessionLocal()
         try:
-            if kind == "backup":
-                # Find the running record for this job and mark it failed
-                record = (
-                    db.query(BackupRecord)
-                    .filter(BackupRecord.job_id == entity_id, BackupRecord.status == "running")
-                    .order_by(BackupRecord.started_at.desc())
-                    .first()
-                )
-                if record:
-                    record.status = "error"
-                    record.error_message = message
-                    record.completed_at = datetime.now(timezone.utc)
-                    db.commit()
-                    job_name = record.job.name if record.job else str(entity_id)
+            record = db.get(BackupRecord, record_id)
+            if record is not None and record.status == "running":
+                record.status = "error"
+                record.error_message = message
+                record.completed_at = datetime.now(timezone.utc)
+                db.commit()
+                job_name = record.display_job_name or f"record-{record_id}"
+                if restart_containers:
                     self._restart_recorded_containers(record, job_name)
-                    notification_service.notify_event("failure", job_name, message)
+                notification_service.notify_event("failure", job_name, message)
         except Exception as exc:
             logger.error("Failed to mark incomplete job: %s", exc)
         finally:
@@ -257,7 +360,7 @@ class BackupService:
                 "Could not restart containers for terminated job '%s': %s", job_name, exc
             )
 
-    def _run_backup(self, job_id: int) -> None:
+    def _run_backup(self, job_id: int, record_id: int | None = None) -> None:
         from app.database import SessionLocal
         from app.models import BackupJob, BackupRecord
         from app.services.docker_service import docker_service
@@ -273,19 +376,20 @@ class BackupService:
 
         try:
             job = db.get(BackupJob, job_id)
+            if record_id is not None:
+                # Created by the parent process (see _run_with_timeout).
+                record = db.get(BackupRecord, record_id)
             if not job:
                 logger.error("Backup job %d not found", job_id)
+                if record is not None and record.status == "running":
+                    record.status = "error"
+                    record.error_message = "Job was deleted before the backup started"
+                    record.completed_at = datetime.now(timezone.utc)
+                    db.commit()
                 return
 
-            # Create a running record
-            record = BackupRecord(
-                job_id=job.id,
-                status="running",
-                started_at=datetime.now(timezone.utc),
-            )
-            db.add(record)
-            db.commit()
-            db.refresh(record)
+            if record is None:
+                record = self._create_running_record(db, job)
 
             self._log(db, "info", job.name, f"Backup job '{job.name}' started")
 
@@ -474,8 +578,11 @@ class BackupService:
 
             job_name = "unknown"
             try:
-                if record is not None:
-                    record = db.get(BackupRecord, record.id)
+                # The parent-created record may not have been loaded yet if the
+                # failure came first; find it by id so it is still marked.
+                rid = record.id if record is not None else record_id
+                if rid is not None:
+                    record = db.get(BackupRecord, rid)
                 j = db.get(BackupJob, job_id)
                 if j:
                     job_name = j.name
@@ -575,8 +682,13 @@ class BackupService:
                 logger.error("Backup record %d not found", backup_id)
                 return
 
-            job = record.job
-            job_name = job.name if job else "unknown"
+            # The job may have been deleted since; its records are kept, with
+            # the job's name, label and storage stored on the record itself.
+            job_name = record.display_job_name or "unknown"
+
+            label = restore_label(record)
+            if label is None:
+                raise RuntimeError(RESTORE_NO_LABEL_MESSAGE)
 
             self._log(db, "info", job_name, f"Restore started from backup #{backup_id}")
 
@@ -586,7 +698,11 @@ class BackupService:
             local_archive = temp_dir / f"restore_{backup_id}.tar.gz"
 
             if record.storage_path:
-                storage = job.storage
+                # Only the record's own storage: the job's current one is not
+                # where this archive was written.
+                storage = record.storage
+                if storage is None:
+                    raise RuntimeError(STORAGE_GONE_MESSAGE)
                 storage_config = json.loads(storage.config_json or "{}")
                 storage_service.download(
                     storage.type, storage_config, record.storage_path, str(local_archive)
@@ -597,10 +713,21 @@ class BackupService:
                 raise FileNotFoundError("No backup archive found for restore")
 
             # 2. Stop containers
-            label_key = getattr(job, "label_key", None) or settings.DOCKER_LABEL_KEY
-            label_value = getattr(job, "label_value", None) or job_name
+            label_key, label_value = label
             containers = docker_service.find_containers_by_label(label_key, label_value)
             running_ids = [c["id"] for c in containers if c["status"] == "running"]
+            # Also the containers this backup stopped, by name: they used these
+            # volumes then, and still may if their label has changed since.
+            try:
+                recorded_names = set(json.loads(record.containers_stopped or "[]"))
+            except (json.JSONDecodeError, TypeError):
+                recorded_names = set()
+            if recorded_names:
+                # all=False: only running containers, and not served from the
+                # list cache, so the status is current.
+                for c in docker_service.list_containers(all=False):
+                    if c["name"] in recorded_names and c["id"] not in running_ids:
+                        running_ids.append(c["id"])
             stopped = docker_service.stop_containers(running_ids)
 
             # 3. Split the archive per volume and import via helper containers

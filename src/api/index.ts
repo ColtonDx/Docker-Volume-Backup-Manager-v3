@@ -9,6 +9,7 @@ import type {
   BackupRecord,
   DashboardStats,
   ImportBackupsResponse,
+  DeleteBackupResponse,
   JobDetailStats,
   LogEntry,
   MessageResponse,
@@ -78,7 +79,8 @@ export const fetchStorages = () => api.get<StorageBackend[]>("/storages");
 export const fetchStorage = (id: number) => api.get<StorageBackend>(`/storages/${id}`);
 export const createStorage = (data: StorageBackendCreate) => api.post<StorageBackend>("/storages", data);
 export const updateStorage = (id: number, data: StorageBackendUpdate) => api.put<StorageBackend>(`/storages/${id}`, data);
-export const deleteStorage = (id: number) => api.delete<void>(`/storages/${id}`);
+export const deleteStorage = (id: number, force = false) =>
+  api.delete<void>(`/storages/${id}${force ? "?force=true" : ""}`);
 export const testStorage = (id: number) => api.post<TestResponse>(`/storages/${id}/test`);
 export const fetchRcloneRemotes = () => api.get<{ remotes: string[]; error?: string }>("/storages/rclone/remotes");
 
@@ -102,7 +104,7 @@ export const fetchBackups = (params?: { job_id?: number; status?: string; limit?
 };
 export const fetchBackup = (id: number) => api.get<BackupRecord>(`/backups/${id}`);
 export const restoreBackup = (id: number) => api.post<MessageResponse>(`/backups/${id}/restore`);
-export const deleteBackup = (id: number) => api.delete<void>(`/backups/${id}`);
+export const deleteBackup = (id: number) => api.delete<DeleteBackupResponse>(`/backups/${id}`);
 export const importBackups = (jobId: number) => api.post<ImportBackupsResponse>(`/backups/import?job_id=${jobId}`);
 
 // ---- Logs ---------------------------------------------------------------

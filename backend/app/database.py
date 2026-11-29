@@ -103,7 +103,15 @@ def _sqlcipher_creator(db_path: str, passphrase: str):
     import sqlcipher3
 
     def creator():
-        conn = sqlcipher3.connect(db_path)
+        # check_same_thread=False, as for the plain-SQLite engine: FastAPI runs
+        # a sync dependency's setup and teardown on different threadpool
+        # threads, so a session's connection can be closed on a thread other
+        # than the one that opened it. With the default, every such close
+        # failed with "SQLite objects created in a thread can only be used in
+        # that same thread" (logged by the pool on reset/terminate) and the
+        # connection was left to the garbage collector. Each connection is
+        # still used by one session, and so one thread, at a time.
+        conn = sqlcipher3.connect(db_path, check_same_thread=False)
         _apply_new_key(conn, passphrase)
         return conn
 
@@ -470,6 +478,196 @@ def _m004_normalize_timezone(conn) -> None:
     log.info("Migration 4: normalized stored timezone %r -> %r", tz, normalized)
 
 
+# Frozen copy of the backup_records schema this migration produces. Kept here
+# rather than derived from the model so the migration stays the same even if
+# the model changes later.
+_M005_BACKUP_RECORDS_DDL = """
+CREATE TABLE backup_records__m005 (
+    id INTEGER NOT NULL,
+    job_id INTEGER,
+    job_name VARCHAR,
+    storage_id INTEGER,
+    label_key VARCHAR,
+    label_value VARCHAR,
+    status VARCHAR NOT NULL,
+    size_bytes BIGINT,
+    duration_seconds FLOAT,
+    file_path VARCHAR,
+    storage_path VARCHAR,
+    started_at DATETIME NOT NULL,
+    completed_at DATETIME,
+    error_message TEXT,
+    containers_stopped TEXT,
+    volumes_backed_up TEXT,
+    PRIMARY KEY (id),
+    FOREIGN KEY(job_id) REFERENCES backup_jobs (id) ON DELETE SET NULL,
+    FOREIGN KEY(storage_id) REFERENCES storage_backends (id) ON DELETE SET NULL
+)
+"""
+
+_M005_COLUMNS = (
+    "id", "job_id", "job_name", "storage_id", "label_key", "label_value", "status", "size_bytes",
+    "duration_seconds", "file_path", "storage_path", "started_at",
+    "completed_at", "error_message", "containers_stopped", "volumes_backed_up",
+)
+
+
+def _m005_records_needs_rebuild(cur) -> bool:
+    cols = {row[1]: row for row in cur.execute("PRAGMA table_info(backup_records)")}
+    if not {"job_name", "storage_id", "label_key", "label_value"} <= cols.keys():
+        return True
+    if cols["job_id"][3]:  # notnull
+        return True
+    fks = list(cur.execute("PRAGMA foreign_key_list(backup_records)"))
+    # (id, seq, table, from, to, on_update, on_delete, match)
+    for col, target in (("job_id", "backup_jobs"), ("storage_id", "storage_backends")):
+        if not any(fk[3] == col and fk[2] == target and fk[6] == "SET NULL" for fk in fks):
+            return True
+    return False
+
+
+def _m005_backfill(cur) -> None:
+    """Fill the per-record job details from the job, where still missing."""
+    cur.execute(
+        "UPDATE backup_records SET job_name = "
+        "(SELECT j.name FROM backup_jobs j WHERE j.id = backup_records.job_id) "
+        "WHERE job_name IS NULL AND job_id IS NOT NULL"
+    )
+    cur.execute(
+        "UPDATE backup_records SET storage_id = "
+        "(SELECT s.id FROM backup_jobs j JOIN storage_backends s ON s.id = j.storage_id "
+        "WHERE j.id = backup_records.job_id) "
+        "WHERE storage_id IS NULL AND job_id IS NOT NULL"
+    )
+    # The effective label, as the backup itself resolves it: an empty key means
+    # the configured default, an empty value means the job name.
+    cur.execute(
+        "UPDATE backup_records SET label_key = "
+        "(SELECT COALESCE(NULLIF(j.label_key, ''), ?) FROM backup_jobs j "
+        "WHERE j.id = backup_records.job_id) "
+        "WHERE label_key IS NULL AND job_id IS NOT NULL",
+        (settings.DOCKER_LABEL_KEY,),
+    )
+    cur.execute(
+        "UPDATE backup_records SET label_value = "
+        "(SELECT COALESCE(NULLIF(j.label_value, ''), j.name) FROM backup_jobs j "
+        "WHERE j.id = backup_records.job_id) "
+        "WHERE label_value IS NULL AND job_id IS NOT NULL"
+    )
+
+
+def _m005_keep_history_on_job_delete(conn) -> None:
+    """Keep backup records when their job is deleted.
+
+    backup_records.job_id becomes nullable with ON DELETE SET NULL, and each
+    record gains job_name, storage_id, label_key and label_value (backfilled
+    from its job) so a record whose job is gone still says where it came from,
+    where its archive is, and which containers a restore must stop.
+
+    SQLite cannot alter a foreign key in place, so the table is rebuilt using
+    SQLite's documented procedure: foreign keys off, then in one transaction
+    create the new table, copy every row, drop the old table, rename, recreate
+    the indexes and triggers, backfill, and run foreign_key_check. Any failure
+    rolls the whole transaction back and leaves the original table untouched.
+    Records whose job no longer exists (left behind by versions that did not
+    enforce foreign keys) are kept with job_id NULL.
+    """
+    conn.commit()  # end any SQLAlchemy-level transaction
+    raw = conn.connection.dbapi_connection
+    cur = raw.cursor()
+    try:
+        if raw.in_transaction:
+            raw.commit()
+
+        if not _m005_records_needs_rebuild(cur):
+            # Fresh install (created from the current model): only backfill.
+            cur.execute("BEGIN")
+            try:
+                _m005_backfill(cur)
+                raw.commit()
+            except Exception:
+                raw.rollback()
+                raise
+            return
+
+        old_cols = [row[1] for row in cur.execute("PRAGMA table_info(backup_records)")]
+        # Indexes and triggers on the old table are dropped with it; keep their
+        # definitions to recreate them. Auto-indexes have no SQL and need none.
+        extras = _m005_saved_extras(cur)
+
+        # Must be set outside a transaction; it is a no-op inside one.
+        cur.execute("PRAGMA foreign_keys=OFF")
+        try:
+            cur.execute("BEGIN")
+            try:
+                cur.execute("DROP TABLE IF EXISTS backup_records__m005")
+                cur.execute(_M005_BACKUP_RECORDS_DDL)
+
+                select_exprs = []
+                for col in _M005_COLUMNS:
+                    if col == "job_id":
+                        # Dangling references become NULL (the job is gone).
+                        select_exprs.append(
+                            "(SELECT j.id FROM backup_jobs j WHERE j.id = r.job_id)"
+                        )
+                    elif col == "storage_id" and col in old_cols:
+                        select_exprs.append(
+                            "(SELECT s.id FROM storage_backends s WHERE s.id = r.storage_id)"
+                        )
+                    elif col in old_cols:
+                        select_exprs.append(f"r.{col}")
+                    else:
+                        select_exprs.append("NULL")
+
+                cur.execute(
+                    f"INSERT INTO backup_records__m005 ({', '.join(_M005_COLUMNS)}) "
+                    f"SELECT {', '.join(select_exprs)} FROM backup_records r"
+                )
+
+                old_count = cur.execute("SELECT count(*) FROM backup_records").fetchone()[0]
+                new_count = cur.execute("SELECT count(*) FROM backup_records__m005").fetchone()[0]
+                if old_count != new_count:
+                    raise RuntimeError(
+                        f"backup_records rebuild copied {new_count} of {old_count} rows"
+                    )
+
+                cur.execute("DROP TABLE backup_records")
+                cur.execute("ALTER TABLE backup_records__m005 RENAME TO backup_records")
+                for sql in extras:
+                    cur.execute(sql)
+
+                _m005_backfill(cur)
+
+                problems = list(cur.execute("PRAGMA foreign_key_check(backup_records)"))
+                if problems:
+                    raise RuntimeError(
+                        f"backup_records rebuild left {len(problems)} foreign key violation(s)"
+                    )
+                raw.commit()
+            except Exception:
+                raw.rollback()
+                raise
+        finally:
+            cur.execute("PRAGMA foreign_keys=ON")
+
+        log.info(
+            "Migration 5: rebuilt backup_records (%d rows); records now outlive their job",
+            new_count,
+        )
+    finally:
+        cur.close()
+
+
+def _m005_saved_extras(cur) -> list[str]:
+    """SQL of the indexes and triggers defined on backup_records."""
+    return [
+        row[0] for row in cur.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'backup_records' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        )
+    ]
+
+
 # Registry: (version, description, function)
 # APPEND ONLY — never edit or remove existing rows.
 MIGRATIONS: list[tuple[int, str, object]] = [
@@ -477,6 +675,7 @@ MIGRATIONS: list[tuple[int, str, object]] = [
     (2, "add indexes on backup_records and log_entries", _m002_add_indexes),
     (3, "add timeout_seconds to backup_jobs", _m003_add_job_timeout),
     (4, "normalize stored timezone to valid IANA key", _m004_normalize_timezone),
+    (5, "keep backup records when their job is deleted", _m005_keep_history_on_job_delete),
 ]
 
 

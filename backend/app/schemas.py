@@ -262,7 +262,8 @@ class BackupJobOut(BaseModel):
 
 class BackupRecordOut(BaseModel):
     id: int
-    job_id: int
+    # None when the job has since been deleted; job_name still identifies it.
+    job_id: int | None = None
     job_name: str = ""
     status: str
     size_bytes: int | None = None
@@ -285,7 +286,7 @@ class BackupRecordOut(BaseModel):
             d: dict[str, Any] = {
                 "id": data.id,
                 "job_id": data.job_id,
-                "job_name": data.job.name if data.job else "",
+                "job_name": data.display_job_name,
                 "status": data.status,
                 "size_bytes": data.size_bytes,
                 "duration_seconds": data.duration_seconds,

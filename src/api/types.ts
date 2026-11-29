@@ -148,7 +148,8 @@ export interface BackupJobUpdate {
 // Backup Records
 export interface BackupRecord {
   id: number;
-  job_id: number;
+  /** null once the job has been deleted; job_name still names it. */
+  job_id: number | null;
   job_name: string;
   status: "running" | "success" | "error" | "warning";
   size_bytes: number | null;
@@ -248,6 +249,12 @@ export interface MessageResponse {
 export interface TestResponse {
   success: boolean;
   message: string;
+}
+
+export interface DeleteBackupResponse {
+  archive_deleted: boolean;
+  /** True when the archive was left in place because its storage backend was deleted. */
+  storage_missing: boolean;
 }
 
 export interface ImportBackupsResponse {

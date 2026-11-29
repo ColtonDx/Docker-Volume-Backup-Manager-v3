@@ -205,7 +205,8 @@ def localfs_config(app_env):
 
 # Rows created by the factories below, cleaned up in dependency order by the
 # _cleanup_rows fixture. PRAGMA foreign_keys is ON, so order matters:
-# records -> jobs -> storages.
+# records -> jobs -> storages. Records kept from a job a test deleted have
+# job_id NULL and are matched by job_name instead.
 _pending_jobs: list = []
 _pending_storages: list = []
 
@@ -215,17 +216,21 @@ def _cleanup_rows(db):
     """Remove rows created during a test, respecting foreign keys."""
     yield
 
-    from app.models import BackupRecord
+    from app.models import BackupJob, BackupRecord
 
     try:
         for job in _pending_jobs:
             db.query(BackupRecord).filter(
-                BackupRecord.job_id == job.id
+                (BackupRecord.job_id == job.id)
+                | (BackupRecord.job_id.is_(None) & (BackupRecord.job_name == job.name))
             ).delete(synchronize_session=False)
         db.commit()
 
         for job in _pending_jobs:
-            db.delete(job)
+            # A test may already have deleted the job itself.
+            db.query(BackupJob).filter(BackupJob.id == job.id).delete(
+                synchronize_session=False
+            )
         db.commit()
 
         for storage in _pending_storages:
