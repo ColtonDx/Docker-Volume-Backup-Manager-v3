@@ -177,11 +177,48 @@ def update_job(job_id: int, body: BackupJobUpdate, db: Session = Depends(get_db)
 
 @router.delete("/{job_id}", status_code=204)
 def delete_job(job_id: int, db: Session = Depends(get_db)):
+    """Delete a job, keeping its backup history.
+
+    Its backup records are detached (job_id set to NULL) rather than deleted, so
+    the archives stay listed and restorable; each record keeps the job's name
+    and the storage backend it was written to.
+    """
     job = db.get(BackupJob, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+
+    activity = backup_service.job_activity(job.id)
+    if activity is None:
+        has_running_record = (
+            db.query(BackupRecord.id)
+            .filter(BackupRecord.job_id == job.id, BackupRecord.status == "running")
+            .first()
+            is not None
+        )
+        if has_running_record:
+            activity = "running"
+    if activity is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Job '{job.name}' has a backup {activity}. "
+                "Wait for it to finish before deleting the job."
+            ),
+        )
+
+    # Detach explicitly rather than relying on ON DELETE SET NULL, so this
+    # works whether or not foreign key enforcement is on for the connection.
+    db.query(BackupRecord).filter(BackupRecord.job_id == job.id).update(
+        {
+            BackupRecord.job_id: None,
+            BackupRecord.job_name: job.name,
+            BackupRecord.storage_id: func.coalesce(BackupRecord.storage_id, job.storage_id),
+        },
+        synchronize_session=False,
+    )
     db.delete(job)
     db.commit()
+    logger.info("Deleted job '%s'; its backup history was kept", job.name)
     scheduler_service.sync_jobs()
 
 

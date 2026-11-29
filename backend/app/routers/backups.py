@@ -65,11 +65,14 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
     # Attempt to delete the file from its storage backend before removing the DB record.
     # If the storage delete fails we abort so the user can investigate (record stays intact).
     if record.storage_path:
+        # The record's own storage is where the archive was written; fall back
+        # to the job's for records that predate storage_id.
         job = record.job  # lazy-joined relationship
-        if job and job.storage:
-            config = json.loads(job.storage.config_json or "{}")
+        storage = record.storage or (job.storage if job else None)
+        if storage:
+            config = json.loads(storage.config_json or "{}")
             try:
-                storage_service.delete_remote(job.storage.type, config, record.storage_path)
+                storage_service.delete_remote(storage.type, config, record.storage_path)
             except Exception as exc:
                 raise HTTPException(
                     status_code=500,
@@ -99,9 +102,15 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Failed to list files: {exc}")
 
     # Get existing storage_paths to avoid duplicates
+    # Include records kept from a deleted job of the same name, so re-creating
+    # a job does not import its archives a second time.
     existing_paths = set(
         r[0] for r in db.query(BackupRecord.storage_path)
-        .filter(BackupRecord.job_id == job.id, BackupRecord.storage_path.isnot(None))
+        .filter(
+            (BackupRecord.job_id == job.id)
+            | (BackupRecord.job_id.is_(None) & (BackupRecord.job_name == job.name)),
+            BackupRecord.storage_path.isnot(None),
+        )
         .all()
     )
 
@@ -131,6 +140,8 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
 
         record = BackupRecord(
             job_id=job.id,
+            job_name=job.name,
+            storage_id=storage.id,
             status="success",
             size_bytes=f.get("size"),
             duration_seconds=None,

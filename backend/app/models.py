@@ -104,7 +104,16 @@ class BackupRecord(Base):
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    job_id = Column(Integer, ForeignKey("backup_jobs.id"), nullable=False)
+    # NULL once the job has been deleted: the record (and its archive) is kept
+    # so it can still be restored, and job_name says where it came from.
+    job_id = Column(Integer, ForeignKey("backup_jobs.id", ondelete="SET NULL"), nullable=True)
+    # Name of the job when the backup was taken. The live job name is preferred
+    # while the job exists; this is what history shows after it is deleted.
+    job_name = Column(String, nullable=True)
+    # Storage backend the archive was written to. Restores and deletes use it
+    # rather than the job's current storage, which may have changed since, and
+    # it keeps the archive reachable after the job is gone.
+    storage_id = Column(Integer, ForeignKey("storage_backends.id", ondelete="SET NULL"), nullable=True)
     status = Column(String, nullable=False)  # running | success | error | warning
     size_bytes = Column(BigInteger, nullable=True)
     duration_seconds = Column(Float, nullable=True)
@@ -118,6 +127,14 @@ class BackupRecord(Base):
     volumes_backed_up = Column(Text, nullable=True)
 
     job = relationship("BackupJob", lazy="joined")
+    storage = relationship("StorageBackend")
+
+    @property
+    def display_job_name(self) -> str:
+        """Live job name if the job still exists, else the name stored at backup time."""
+        if self.job is not None:
+            return self.job.name
+        return self.job_name or ""
 
 
 # ---------------------------------------------------------------------------

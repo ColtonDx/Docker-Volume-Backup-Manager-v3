@@ -101,12 +101,24 @@ class BackupService:
         self._semaphore = threading.Semaphore(settings.MAX_CONCURRENT_BACKUPS)
         # Tracks job IDs waiting for the semaphore (not yet running).
         self._queued: set[int] = set()
+        # Job IDs whose backup holds the semaphore (worker starting or running).
+        self._active: set[int] = set()
         self._queue_lock = threading.Lock()
 
     @property
     def queued_job_ids(self) -> frozenset[int]:
         with self._queue_lock:
             return frozenset(self._queued)
+
+    def job_activity(self, job_id: int) -> str | None:
+        """Return "running" or "queued" if this process has a backup in flight
+        for the job, else None."""
+        with self._queue_lock:
+            if job_id in self._active:
+                return "running"
+            if job_id in self._queued:
+                return "queued"
+        return None
 
     def run_backup(self, job_id: int) -> None:
         """Execute a backup for the given job. Runs in a background thread."""
@@ -128,7 +140,12 @@ class BackupService:
         with self._semaphore:
             with self._queue_lock:
                 self._queued.discard(job_id)
-            self._run_with_timeout(job_id, kind="backup")
+                self._active.add(job_id)
+            try:
+                self._run_with_timeout(job_id, kind="backup")
+            finally:
+                with self._queue_lock:
+                    self._active.discard(job_id)
 
     def _do_restore(self, backup_id: int) -> None:
         with self._semaphore:
@@ -219,7 +236,7 @@ class BackupService:
                     record.error_message = message
                     record.completed_at = datetime.now(timezone.utc)
                     db.commit()
-                    job_name = record.job.name if record.job else str(entity_id)
+                    job_name = record.display_job_name or str(entity_id)
                     self._restart_recorded_containers(record, job_name)
                     notification_service.notify_event("failure", job_name, message)
         except Exception as exc:
@@ -280,6 +297,8 @@ class BackupService:
             # Create a running record
             record = BackupRecord(
                 job_id=job.id,
+                job_name=job.name,
+                storage_id=job.storage_id,
                 status="running",
                 started_at=datetime.now(timezone.utc),
             )
@@ -575,8 +594,10 @@ class BackupService:
                 logger.error("Backup record %d not found", backup_id)
                 return
 
+            # The job may have been deleted since; its records are kept, with
+            # the job's name and storage stored on the record itself.
             job = record.job
-            job_name = job.name if job else "unknown"
+            job_name = record.display_job_name or "unknown"
 
             self._log(db, "info", job_name, f"Restore started from backup #{backup_id}")
 
@@ -586,7 +607,11 @@ class BackupService:
             local_archive = temp_dir / f"restore_{backup_id}.tar.gz"
 
             if record.storage_path:
-                storage = job.storage
+                storage = record.storage or (job.storage if job else None)
+                if storage is None:
+                    raise RuntimeError(
+                        "The storage backend this backup was written to no longer exists"
+                    )
                 storage_config = json.loads(storage.config_json or "{}")
                 storage_service.download(
                     storage.type, storage_config, record.storage_path, str(local_archive)

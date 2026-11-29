@@ -109,6 +109,57 @@ def test_backup_and_restore_roundtrip(
     )
 
 
+def test_restore_after_job_is_deleted(env, make_storage, make_job, localfs_config):
+    """Deleting a job keeps its records, and they still restore the data.
+
+    Deleting a job that had run used to fail on the foreign key; history must
+    now survive the delete and remain usable for a real restore.
+    """
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord
+    from app.routers.jobs import delete_job
+
+    job_name = f"deleted-{env.run_id}"
+    original = {"keep.txt": "still here\n", "sub/file.bin": "y" * 2048}
+    volume = env.create_volume("del-vol", original)
+    env.create_workload("del-app", volumes={volume: "/data"}, labels={LABEL_KEY: job_name})
+
+    storage = make_storage(f"store-del-{env.run_id}", "localfs", localfs_config)
+    job = make_job(job_name, storage, LABEL_KEY, job_name)
+
+    record = run_backup(job.id)
+    assert record.status == "success", f"backup failed: {record.error_message}"
+
+    session = SessionLocal()
+    try:
+        delete_job(job.id, session)
+        assert session.get(BackupJob, job.id) is None
+    finally:
+        session.close()
+
+    session = SessionLocal()
+    try:
+        kept = session.get(BackupRecord, record.id)
+        assert kept is not None, "the job's backup record was deleted"
+        assert kept.job_id is None
+        assert kept.job_name == job_name
+        assert kept.storage_id == storage.id
+    finally:
+        session.close()
+
+    env.client.containers.run(
+        WORKLOAD_IMAGE,
+        command=["sh", "-c", "rm -rf /data/* /data/.[!.]* 2>/dev/null; true"],
+        volumes={volume: {"bind": "/data", "mode": "rw"}},
+        remove=True,
+    )
+    assert env.read_volume(volume) == {}
+
+    run_restore(record.id)
+
+    assert env.read_volume(volume) == original
+
+
 @pytest.mark.parametrize("config_fixture,storage_type", BACKENDS)
 def test_upload_is_verified_against_remote(
     request, env, make_storage, make_job, config_fixture, storage_type

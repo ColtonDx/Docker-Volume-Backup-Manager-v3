@@ -574,7 +574,7 @@ export default function BackupJobs() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Backup Job</AlertDialogTitle>
-            <AlertDialogDescription>This will permanently remove this backup job. This action cannot be undone.</AlertDialogDescription>
+            <AlertDialogDescription>This will permanently remove this backup job. Its backup history and archives are kept and can still be restored from the Restore page.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -594,7 +594,7 @@ export default function BackupJobs() {
                 <ul className="list-disc list-inside space-y-0.5 text-sm text-foreground">
                   {selectedJobs.map((j) => <li key={j.id}>{j.name}</li>)}
                 </ul>
-                <p className="mt-2">This action cannot be undone.</p>
+                <p className="mt-2">This action cannot be undone. Their backup history and archives are kept and can still be restored from the Restore page.</p>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>

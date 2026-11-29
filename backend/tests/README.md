@@ -122,4 +122,9 @@ captures function objects at import time, so `patch.object(StorageService,
 
 **Foreign keys are enforced.** `PRAGMA foreign_keys=ON` means backup records
 must be deleted before the jobs they reference; the `_cleanup_rows` fixture
-handles the ordering.
+handles the ordering. Deleting a job keeps its records (`job_id` becomes NULL,
+`job_name` is kept), so the fixture also removes records matched by job name.
+
+`test_job_delete_history.py` (no Docker) covers job deletion keeping history,
+the 409 for a job with a backup in flight, and schema migration 5 run against a
+database built with the previous `backup_records` schema.

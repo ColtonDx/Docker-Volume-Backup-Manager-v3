@@ -148,7 +148,8 @@ export interface BackupJobUpdate {
 // Backup Records
 export interface BackupRecord {
   id: number;
-  job_id: number;
+  /** null once the job has been deleted; job_name still names it. */
+  job_id: number | null;
   job_name: string;
   status: "running" | "success" | "error" | "warning";
   size_bytes: number | null;

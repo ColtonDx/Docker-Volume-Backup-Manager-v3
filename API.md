@@ -128,10 +128,14 @@ Update an existing backup job. All fields are optional (partial update).
 
 ### `DELETE /jobs/{job_id}`
 
-Delete a backup job.
+Delete a backup job. Its backup history is kept: the job's backup records are
+detached (`job_id` becomes `null`) but keep the job's name and the storage
+backend they were written to, so they are still listed by `GET /backups` and
+can still be restored or deleted.
 
 **Response `204`:** No content  
-**Response `404`:** Job not found
+**Response `404`:** Job not found  
+**Response `409`:** The job has a backup running or queued; wait for it to finish
 
 ---
 
@@ -738,8 +742,8 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 | Field | Type | Description |
 |-------|------|-------------|
 | `id` | int | — |
-| `job_id` | int | — |
-| `job_name` | string | — |
+| `job_id` | int\|null | `null` once the job has been deleted |
+| `job_name` | string | The job's name (kept after the job is deleted) |
 | `status` | string | `success`, `error`, `warning`, `running` |
 | `size_bytes` | int\|null | Archive file size |
 | `duration_seconds` | float\|null | — |
