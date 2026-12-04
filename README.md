@@ -25,6 +25,7 @@ A self-hosted web app for backing up Docker container volumes. It stops the targ
 - [Data persistence](#data-persistence)
 - [Building from source](#building-from-source)
 - [Tests](#tests)
+- [Release check](#release-check)
 - [TLS / HTTPS](#tls--https)
 - [Database encryption](#database-encryption)
 
@@ -716,6 +717,43 @@ failure, and the data-integrity rules.
 Everything it creates is namespaced `dvbmtest-*` and removed afterwards,
 including on failure. Tests needing Docker skip automatically when the daemon is
 unreachable. See `backend/tests/README.md` for the coverage table.
+
+---
+
+## Release check
+
+`scripts/demo_data.py` (Python standard library only) fills a running instance
+with demo configuration through the HTTP API and checks it back, so an upgrade
+can be shown to keep every stored setting:
+
+```bash
+export APP_PASSWORD=...   # the instance's password; never printed
+python3 scripts/demo_data.py seed   --url http://127.0.0.1:8000
+python3 scripts/demo_data.py verify --url http://127.0.0.1:8000
+```
+
+`seed` creates storage backends (local filesystem under `/local-backups`, plus
+S3, SFTP, FTP and rclone records with `*.example.test` hosts and made-up
+credentials), schedules, retention policies, jobs, one notification channel of
+each type and non-default settings. Items that already exist are skipped. It
+never runs a backup, restore or cleanup and never tests a connection; enabled
+jobs only have schedules that are paused or fire on 29 February. `verify`
+checks every value (secrets must be masked in API responses and intact in the
+configuration export) and exits non-zero with a list of differences. Add
+`--insecure` for an HTTPS instance with the self-signed certificate. Use it on a
+test instance only.
+
+Before a release:
+
+1. Run the previous release on new named volumes (`/data`, `/backups`,
+   `/local-backups`), wait for it to be healthy, then `seed` and `verify`.
+2. Start the candidate image on the same volumes, wait for it to be healthy,
+   and `verify` again.
+3. Run the candidate on empty volumes, then `seed` and `verify`.
+4. Check the logs for errors and tracebacks.
+
+The app starts and serves the API without a Docker socket, so these runs do
+not need one.
 
 ---
 
