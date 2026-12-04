@@ -75,7 +75,10 @@ def build_config_zip(db, backup_type: str | None = None) -> bytes:
         ), indent=2))
         zf.writestr("backup_jobs.json", json.dumps(rows_to_dicts(
             db.query(BackupJob).all(),
-            ["id", "name", "label_key", "label_value", "storage_id", "schedule_id", "retention_id", "enabled", "created_at", "updated_at"],
+            [
+                "id", "name", "label_key", "label_value", "storage_id", "schedule_id", "retention_id",
+                "enabled", "timeout_seconds", "created_at", "updated_at",
+            ],
         ), indent=2))
         zf.writestr("notification_channels.json", json.dumps(rows_to_dicts(
             db.query(NotificationChannel).all(),

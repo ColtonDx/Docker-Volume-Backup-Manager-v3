@@ -68,6 +68,22 @@ def _decode_setting(value: Any) -> Any:
         return value
 
 
+def _import_timeout(value: Any) -> int | None:
+    """A job timeout from an import file, stored as the job API stores it.
+
+    None means "use the global JOB_TIMEOUT_SECONDS"; 0 means "no timeout" for
+    that job, so it is kept rather than treated as unset.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise HTTPException(status_code=400, detail=f"Invalid timeout_seconds in backup_jobs.json: {value!r}")
+    try:
+        return int(value)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid timeout_seconds in backup_jobs.json: {value!r}")
+
+
 @router.get("", response_model=SettingsBundle)
 def get_settings(db: Session = Depends(get_db)):
     rows = db.query(Setting).all()
@@ -339,6 +355,10 @@ def import_config(
                 row.schedule_id = item.get("schedule_id")
                 row.retention_id = item.get("retention_id")
                 row.enabled = item.get("enabled", True)
+                # Exports made before timeout_seconds was included lack the
+                # key: leave the job's current timeout as it is.
+                if "timeout_seconds" in item:
+                    row.timeout_seconds = _import_timeout(item["timeout_seconds"])
             else:
                 db.add(BackupJob(
                     id=item["id"], name=item["name"],
@@ -348,6 +368,7 @@ def import_config(
                     schedule_id=item.get("schedule_id"),
                     retention_id=item.get("retention_id"),
                     enabled=item.get("enabled", True),
+                    timeout_seconds=_import_timeout(item.get("timeout_seconds")),
                 ))
         imported["backup_jobs"] = len(jobs_list)
 
