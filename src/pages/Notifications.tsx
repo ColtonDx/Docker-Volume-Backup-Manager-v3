@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { fetchNotifications, createNotification, updateNotification, deleteNotification, testNotification } from "@/api";
 import type { NotificationChannel } from "@/api/types";
+import { configForEdit, configForSave, WEBHOOK_METHODS, type ChannelConfig } from "@/lib/notificationConfig";
 
 const typeIcons: Record<string, typeof Mail> = { email: Mail, slack: MessageSquare, discord: MessageCircle, gotify: Bell, ntfy: BellRing, webhook: Webhook };
 const eventLabels: Record<string, { label: string; color: string }> = {
@@ -43,12 +44,13 @@ export default function Notifications() {
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["notifications"] });
 
   const createMut = useMutation({
-    mutationFn: () => createNotification({ name: form.name, type: form.type, config: form.config, events: form.events }),
+    mutationFn: (config: ChannelConfig) => createNotification({ name: form.name, type: form.type, config, events: form.events }),
     onSuccess: () => { toast.success(`Channel "${form.name}" created`); invalidate(); },
     onError: (err: Error) => toast.error(err.message),
   });
   const updateMut = useMutation({
-    mutationFn: (id: number) => updateNotification(id, { name: form.name, type: form.type, config: form.config, events: form.events }),
+    mutationFn: ({ id, config }: { id: number; config: ChannelConfig }) =>
+      updateNotification(id, { name: form.name, type: form.type, config, events: form.events }),
     onSuccess: () => { toast.success("Channel updated"); invalidate(); },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -75,13 +77,20 @@ export default function Notifications() {
   };
   const openEdit = (ch: NotificationChannel) => {
     setEditing(ch);
-    setForm({ name: ch.name, type: ch.type, config: { ...ch.config }, events: [...ch.events] });
+    setForm({ name: ch.name, type: ch.type, config: configForEdit(ch.type, { ...ch.config }), events: [...ch.events] });
     setDialogOpen(true);
   };
   const handleSave = () => {
     if (!form.name) return;
-    if (editing) updateMut.mutate(editing.id);
-    else createMut.mutate();
+    let config: ChannelConfig;
+    try {
+      config = configForSave(form.type, form.config);
+    } catch (err) {
+      toast.error((err as Error).message);
+      return;
+    }
+    if (editing) updateMut.mutate({ id: editing.id, config });
+    else createMut.mutate(config);
     setDialogOpen(false);
     setEditing(null);
   };
@@ -126,9 +135,14 @@ export default function Notifications() {
                     <div className="space-y-2"><Label>SMTP Host</Label><Input className="bg-background border-border" value={(form.config.smtp_host as string) || ""} onChange={(e) => setConfigField("smtp_host", e.target.value)} /></div>
                     <div className="grid grid-cols-2 gap-4">
                       <div className="space-y-2"><Label>SMTP Port</Label><Input type="number" className="bg-background border-border" value={String(form.config.smtp_port || 587)} onChange={(e) => setConfigField("smtp_port", Number(e.target.value))} /></div>
-                      <div className="space-y-2"><Label>From</Label><Input className="bg-background border-border" value={(form.config.from_email as string) || ""} onChange={(e) => setConfigField("from_email", e.target.value)} /></div>
+                      <div className="space-y-2"><Label>From</Label><Input className="bg-background border-border" value={(form.config.from_address as string) || ""} onChange={(e) => setConfigField("from_address", e.target.value)} /></div>
                     </div>
-                    <div className="space-y-2"><Label>To (comma separated)</Label><Input className="bg-background border-border" value={(form.config.to_emails as string) || ""} onChange={(e) => setConfigField("to_emails", e.target.value)} /></div>
+                    <div className="space-y-2"><Label>To (comma separated)</Label><Input className="bg-background border-border" value={(form.config.to_addresses as string) || ""} onChange={(e) => setConfigField("to_addresses", e.target.value)} /></div>
+                    <div className="grid grid-cols-2 gap-4">
+                      <div className="space-y-2"><Label>Username (optional)</Label><Input className="bg-background border-border" autoComplete="off" value={(form.config.smtp_username as string) || ""} onChange={(e) => setConfigField("smtp_username", e.target.value)} /></div>
+                      <div className="space-y-2"><Label>Password (optional)</Label><Input type="password" className="bg-background border-border" autoComplete="new-password" value={(form.config.smtp_password as string) || ""} onChange={(e) => setConfigField("smtp_password", e.target.value)} /></div>
+                    </div>
+                    <div className="flex items-center gap-2"><Switch checked={form.config.use_tls !== false} onCheckedChange={(v) => setConfigField("use_tls", v)} /><Label>Use STARTTLS</Label></div>
                   </>
                 )}
                 {form.type === "slack" && (
@@ -156,10 +170,13 @@ export default function Notifications() {
                       <Select value={(form.config.method as string) || "POST"} onValueChange={(v) => setConfigField("method", v)}>
                         <SelectTrigger className="bg-background border-border"><SelectValue /></SelectTrigger>
                         <SelectContent className="bg-popover border-border">
-                          <SelectItem value="POST">POST</SelectItem>
-                          <SelectItem value="PUT">PUT</SelectItem>
+                          {WEBHOOK_METHODS.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
                         </SelectContent>
                       </Select>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>Headers (optional JSON object)</Label>
+                      <Input className="bg-background border-border font-mono text-sm" placeholder='{"Authorization": "Bearer ..."}' value={(form.config.headers as string) || ""} onChange={(e) => setConfigField("headers", e.target.value)} />
                     </div>
                   </>
                 )}

@@ -152,6 +152,9 @@ SETTINGS_REFS = {
 
 SECRETS = frozenset({"secret_access_key", "password", "smtp_password", "app_token", "access_token",
                      "webhook_url", "rclone_config_text"})
+# Generic webhook url and headers: masked by releases after 3.1.6, shown in full by earlier ones.
+# Either is accepted so the same check runs before and after an upgrade.
+MASKED_IN_LATER_RELEASES = frozenset({"url", "headers"})
 
 
 # ---------------------------------------------------------------- HTTP
@@ -311,6 +314,9 @@ def check_config(c: Checker, what: str, shown: dict, stored: dict, want: dict):
             c.same(shown.get(key), SENTINEL, f"{what}: {key} in the API response")
             # Never echo the stored secret itself.
             c.check(stored.get(key) == value, f"{what}: stored {key} differs from what was saved")
+        elif key in MASKED_IN_LATER_RELEASES:
+            c.check(shown.get(key) in (value, SENTINEL), f"{what}: {key} in the API response")
+            c.same(stored.get(key), value, f"{what}: exported {key}")
         else:
             c.same(shown.get(key), value, f"{what}: {key}")
             c.same(stored.get(key), value, f"{what}: exported {key}")

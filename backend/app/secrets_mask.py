@@ -27,17 +27,23 @@ SECRET_KEYS: frozenset[str] = frozenset({
     "app_token",           # gotify
     "access_token",        # ntfy
     "webhook_url",         # slack / discord
+    "url",                 # generic webhook (may embed a token)
+    "headers",             # generic webhook (may carry an Authorization header)
     "rclone_config_text",  # settings bundle
     "rclone_config_inline",  # settings bundle (alias)
 })
 
 
 def mask_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of *config* with non-empty secret fields replaced by the sentinel."""
+    """Return a copy of *config* with non-empty secret fields replaced by the sentinel.
+
+    Secret values are usually strings; a non-empty dict or list (webhook headers
+    stored as an object) is masked as a whole.
+    """
     masked = dict(config)
     for key in SECRET_KEYS:
         value = masked.get(key)
-        if isinstance(value, str) and value != "":
+        if isinstance(value, (str, dict, list)) and len(value) > 0:
             masked[key] = SENTINEL
     return masked
 
