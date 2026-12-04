@@ -608,12 +608,16 @@ Create a notification channel.
 
 | Type | Fields |
 |------|--------|
-| `email` | `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password`, `from_addr`, `to_addr`, `use_tls` |
+| `email` | `smtp_host`, `smtp_port` (default `587`), `smtp_username`, `smtp_password`, `from_address`, `to_addresses` (list, or a comma-separated string), `use_tls` (STARTTLS, default `true`) |
 | `slack` | `webhook_url` |
 | `discord` | `webhook_url` |
 | `gotify` | `url`, `token` |
 | `ntfy` | `url`, `topic` |
-| `webhook` | `url`, `method` (default `POST`), `headers` (object) |
+| `webhook` | `url`, `method` (`POST` default, `PUT`, `PATCH` or `GET`; `GET` sends the payload as query parameters), `headers` (object) |
+
+Older email keys are still read when the canonical ones are absent: `from_email` / `to_emails` (saved by earlier UI versions) and `from_addr` / `to_addr` / `smtp_user`.
+
+Secret fields (`smtp_password`, `webhook_url`, `app_token`, `access_token`, and a webhook's `url` and `headers`) are returned as `********`. Sending `********` back in an update keeps the stored value.
 
 **Response `201`:** `NotificationChannel`
 

@@ -16,6 +16,15 @@ from app.schemas import (
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
+def _check_config(channel_type: str, config: dict) -> None:
+    """Refuse settings that could never send (e.g. an unsupported webhook method)."""
+    from app.services.notification_service import validate_channel_config
+    try:
+        validate_channel_config(channel_type, config)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @router.get("", response_model=List[NotificationChannelOut])
 def list_notifications(db: Session = Depends(get_db)):
     return db.query(NotificationChannel).all()
@@ -31,6 +40,7 @@ def get_notification(channel_id: int, db: Session = Depends(get_db)):
 
 @router.post("", response_model=NotificationChannelOut, status_code=201)
 def create_notification(body: NotificationChannelCreate, db: Session = Depends(get_db)):
+    _check_config(body.type, body.config)
     channel = NotificationChannel(
         name=body.name,
         type=body.type,
@@ -51,14 +61,17 @@ def update_notification(
     channel = db.get(NotificationChannel, channel_id)
     if not channel:
         raise HTTPException(status_code=404, detail="Notification channel not found")
+    new_type = body.type if body.type is not None else channel.type
+    if body.config is not None:
+        from app.secrets_mask import unmask_config
+        existing = json.loads(channel.config_json or "{}")
+        new_config = unmask_config(body.config, existing)
+        _check_config(new_type, new_config)
+        channel.config_json = json.dumps(new_config)
     if body.name is not None:
         channel.name = body.name
     if body.type is not None:
         channel.type = body.type
-    if body.config is not None:
-        from app.secrets_mask import unmask_config
-        existing = json.loads(channel.config_json or "{}")
-        channel.config_json = json.dumps(unmask_config(body.config, existing))
     if body.events is not None:
         channel.events_json = json.dumps(body.events)
     if body.enabled is not None:

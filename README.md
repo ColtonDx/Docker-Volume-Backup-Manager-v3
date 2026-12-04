@@ -400,8 +400,8 @@ Required fields:
 - **SMTP Host / Port** -- the outgoing mail server.
 - **From Address** -- the sender address.
 - **To Addresses** -- comma-separated list of recipients.
-- **Use TLS** -- whether to use STARTTLS (recommended).
-- **Username / Password** -- SMTP credentials if the server requires authentication.
+- **Use STARTTLS** -- upgrade the connection with STARTTLS (on by default, recommended).
+- **Username / Password** -- SMTP credentials if the server requires authentication. The password is shown masked after saving; leave it masked to keep the stored value.
 
 #### Slack
 
@@ -440,11 +440,14 @@ Required fields:
 
 #### Generic webhook
 
-Posts a JSON payload to any URL via HTTP POST.
+Sends a JSON payload to any URL.
 
 Required fields:
-- **URL** -- the endpoint to POST to.
+- **URL** -- the endpoint to call.
+- **Method** -- `POST` (default), `PUT`, `PATCH` or `GET`. `GET` sends the payload fields as query parameters instead of a body.
 - **Headers** -- optional JSON object of extra request headers (e.g. for auth tokens).
+
+The URL and headers can carry credentials, so like other secrets they are shown masked after saving; leave them masked to keep the stored values.
 
 The payload structure:
 

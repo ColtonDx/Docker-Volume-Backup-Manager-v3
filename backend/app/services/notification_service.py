@@ -79,6 +79,110 @@ def _validate_outbound_url(url: str) -> None:
             )
 
 
+SMTP_TIMEOUT_SECONDS = 30
+
+# Email channel config keys. The first name in each tuple is the canonical key
+# (what the UI saves); the rest are older names still read so channels saved
+# before the keys were unified keep working without a data migration:
+#   from_email / to_emails        -- saved by earlier versions of the web UI
+#   from_addr / to_addr / smtp_user -- documented in earlier API.md revisions
+_EMAIL_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "from_address": ("from_address", "from_email", "from_addr"),
+    "to_addresses": ("to_addresses", "to_emails", "to_addr"),
+    "smtp_username": ("smtp_username", "smtp_user"),
+}
+
+
+def _first_set(config: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    """Return the first value among *keys* that is present and non-empty."""
+    for key in keys:
+        value = config.get(key)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
+def parse_address_list(value: Any) -> list[str]:
+    """Normalise recipients given as a list or a comma/semicolon separated string."""
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        for part in item.replace(";", ",").split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def email_settings(config: dict[str, Any]) -> dict[str, Any]:
+    """Resolve an email channel config to canonical settings.
+
+    Reads the canonical keys first and falls back to the legacy names in
+    _EMAIL_KEY_ALIASES, so configs saved in any earlier shape still send.
+    """
+    host = (config.get("smtp_host") or "").strip()
+    port = config.get("smtp_port") or 587
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid SMTP port: {port!r}")
+    use_tls = config.get("use_tls", True)
+    if isinstance(use_tls, str):
+        use_tls = use_tls.strip().lower() not in ("false", "0", "no", "off", "")
+    return {
+        "smtp_host": host,
+        "smtp_port": port,
+        "smtp_username": _first_set(config, _EMAIL_KEY_ALIASES["smtp_username"]) or "",
+        "smtp_password": config.get("smtp_password") or "",
+        "from_address": _first_set(config, _EMAIL_KEY_ALIASES["from_address"]) or f"dvbm@{host or 'localhost'}",
+        "to_addresses": parse_address_list(_first_set(config, _EMAIL_KEY_ALIASES["to_addresses"])),
+        "use_tls": bool(use_tls),
+    }
+
+
+# HTTP methods a generic webhook channel may use.
+WEBHOOK_METHODS: tuple[str, ...] = ("POST", "PUT", "PATCH", "GET")
+
+
+def webhook_method(config: dict[str, Any]) -> str:
+    """Return the configured webhook method (default POST), validated against WEBHOOK_METHODS."""
+    raw = config.get("method") or "POST"
+    method = raw.strip().upper() if isinstance(raw, str) else ""
+    if method not in WEBHOOK_METHODS:
+        raise ValueError(
+            f"Unsupported webhook method {raw!r}; use one of {', '.join(WEBHOOK_METHODS)}"
+        )
+    return method
+
+
+def webhook_headers(config: dict[str, Any]) -> dict[str, str]:
+    """Return the webhook's extra headers as a dict (stored as an object or a JSON string)."""
+    headers = config.get("headers")
+    if headers in (None, ""):
+        return {}
+    if isinstance(headers, str):
+        try:
+            headers = json.loads(headers)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Webhook headers are not valid JSON: {exc}")
+    if not isinstance(headers, dict):
+        raise ValueError("Webhook headers must be a JSON object")
+    return {str(k): str(v) for k, v in headers.items()}
+
+
+def validate_channel_config(channel_type: str, config: dict[str, Any]) -> None:
+    """Reject channel settings that could never send. Raises ValueError."""
+    if channel_type == "webhook":
+        webhook_method(config)
+        webhook_headers(config)
+    elif channel_type == "email":
+        email_settings(config)
+
+
 class NotificationService:
     """Dispatches notifications to configured channels."""
 
@@ -154,16 +258,19 @@ class NotificationService:
     @staticmethod
     def _send_email(config: dict, job_name: str, event: str, message: str) -> None:
         from app.config import settings
-        host = config.get("smtp_host", "localhost")
-        port = config.get("smtp_port", 587)
-        username = config.get("smtp_username", "")
-        password = config.get("smtp_password", "")
-        from_addr = config.get("from_address", f"dvbm@{host}")
-        to_addrs = config.get("to_addresses", [])
-        use_tls = config.get("use_tls", True)
+        settings_ = email_settings(config)
+        host = settings_["smtp_host"]
+        port = settings_["smtp_port"]
+        username = settings_["smtp_username"]
+        password = settings_["smtp_password"]
+        from_addr = settings_["from_address"]
+        to_addrs = settings_["to_addresses"]
+        use_tls = settings_["use_tls"]
 
-        if isinstance(to_addrs, str):
-            to_addrs = [to_addrs]
+        if not host:
+            raise ValueError("SMTP host not configured")
+        if not to_addrs:
+            raise ValueError("No recipient addresses configured")
 
         subject = f"[{settings.APP_NAME}] {event.upper()}: {job_name}"
         body = f"Job: {job_name}\nEvent: {event}\n\n{message}"
@@ -173,7 +280,7 @@ class NotificationService:
         msg["From"] = from_addr
         msg["To"] = ", ".join(to_addrs)
 
-        with smtplib.SMTP(host, port) as server:
+        with smtplib.SMTP(host, port, timeout=SMTP_TIMEOUT_SECONDS) as server:
             if use_tls:
                 server.starttls()
             if username:
@@ -272,6 +379,8 @@ class NotificationService:
         url = config.get("url", "")
         if not url:
             raise ValueError("Webhook URL not configured")
+        method = webhook_method(config)
+        headers = webhook_headers(config)
         _validate_outbound_url(url)
 
         payload = {
@@ -282,16 +391,16 @@ class NotificationService:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
-        headers = config.get("headers", {})
-        if isinstance(headers, str):
-            try:
-                headers = json.loads(headers)
-            except Exception:
-                headers = {}
-
-        resp = httpx.post(url, json=payload, headers=headers, timeout=10)
-        resp.raise_for_status()
-        logger.info("Webhook notification sent to %s", url)
+        if method == "GET":
+            # A GET carries no body; send the same fields as query parameters.
+            resp = httpx.request(method, url, params=payload, headers=headers, timeout=10)
+        else:
+            resp = httpx.request(method, url, json=payload, headers=headers, timeout=10)
+        if resp.status_code >= 400:
+            # Not raise_for_status(): its message includes the full URL.
+            raise ValueError(f"Webhook returned HTTP {resp.status_code}")
+        # The URL may embed a token, so log only its host.
+        logger.info("Webhook notification sent (%s %s)", method, urlparse(url).hostname)
 
     # ------------------------------------------------------------------
     # Gotify
