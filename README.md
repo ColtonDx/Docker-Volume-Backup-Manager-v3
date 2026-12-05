@@ -473,6 +473,225 @@ Each job also has an optional `timeout_seconds` field. If the job runs longer th
 
 ### Restore
 
+The Restore page lists all recorded successful backups. Clicking Restore on a backup asks where to restore it to:
+
+- **Original volume(s)**: overwrite the volumes the backup came from. This:
+  1. Downloads the archive from the storage backend to the staging directory.
+  2. Stops the containers associated with the job.
+  3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
+  4. Restarts the containers.
+  5. Deletes the local copy of the archive.
+
+  If any volume import fails, the restore is marked as a warning and the other volumes are still imported. The containers are restarted regardless of partial failures. This is a one-way operation with no built-in rollback.
+- **New volume(s)**: restore into new Docker volumes, one per volume in the backup (by default `<volume>-restored-<date>`; untick a volume to leave it out). The names must be valid Docker volume names and must not exist yet: an existing volume is never overwritten this way. No containers are stopped. New volumes whose import fails are removed again. Use this to inspect a backup or to recover single files without touching the running application.
+- **Download**: save the archive (`.tar.gz`, one folder per volume) to your computer. It is streamed from the storage backend exactly as stored; DVBM does not encrypt archives, so it can be opened with `tar -xzf`.
+
+Restores appear in the **Job Queue** while queued and running, with their target and current step, and stay listed with their result afterwards. They share the `MAX_CONCURRENT_BACKUPS` limit with backups. Restores and downloads are written to the Logs page. Restore does not create a new backup record.
+
+### Config backup
+
+| Setting | Default | Description |
+|---|---|---|
+| Enable config backup | Off | Automatically exports the app configuration as a `.zip` file on a schedule and uploads it to a storage backend. |
+| Storage backend | None | Which storage backend to upload the config backup to. |
+| Schedule | None | Which cron schedule to use for the config backup. |
+| Notification channel | None | A notification channel to alert on config backup results. |
+| Retention policy | None | A retention policy to apply to the config backup files in storage. |
+
+---
+
+## Features in detail
+
+### Backup jobs
+
+A backup job defines what gets backed up and where. Each job has:
+
+- **Name** -- used as the label value when matching containers. Must be unique.
+- **Docker Label** -- the key=value pair used to find containers. Defaults to `dvbm.job=<job name>`. You can override both the key and value per job.
+- **Storage backend** -- where the archive is uploaded.
+- **Schedule** -- optional cron schedule that triggers the job automatically.
+- **Retention policy** -- optional cleanup policy run after each successful backup.
+- **Timeout** -- optional per-job timeout in seconds. Overrides the global `JOB_TIMEOUT_SECONDS`.
+
+**How a backup runs:**
+
+1. Find all containers with the matching label (including stopped ones).
+2. Collect the named Docker volumes attached to those containers. Duplicate volumes are deduplicated.
+3. Stop any containers that are currently running.
+4. For each volume, spin up a temporary `alpine` container with the volume mounted, tar the contents into a staging directory, and remove the helper container.
+5. Bundle all exported volume directories into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
+6. Upload the archive to the configured storage backend.
+7. Restart the containers that were stopped.
+8. Write a record to the database with size, duration, file path, and status.
+9. Delete the archive from the staging directory.
+10. Apply the retention policy if one is set.
+11. Send notifications.
+
+If no containers match the label, the job fails immediately. Containers are not stopped first in this case, so there is no disruption.
+
+### Schedules
+
+Schedules use standard 5-field cron expressions: `minute hour day_of_month month day_of_week`.
+
+Examples:
+
+| Expression | Meaning |
+|---|---|
+| `0 2 * * *` | Every day at 2:00 AM |
+| `0 */6 * * *` | Every 6 hours |
+| `30 3 * * 0` | Every Sunday at 3:30 AM |
+| `0 0 1 * *` | First day of every month at midnight |
+
+Schedules are shared resources. The same schedule can be assigned to multiple jobs and to the config backup. Creating or editing a schedule does not affect any jobs using it until the scheduler is synced (which happens automatically on save).
+
+The scheduler uses the timezone set in Settings. If you change the timezone, the scheduler restarts immediately with the new setting and recalculates all next-run times.
+
+### Storage backends
+
+#### Local filesystem
+
+Stores archives in a directory on disk inside the container. To make backups survive container restarts, bind-mount a host directory to the path you configure (e.g. `/local-backups`).
+
+Configuration fields:
+- **Path** -- absolute path inside the container where archives are written.
+
+#### Amazon S3 / S3-compatible
+
+Uploads archives to an S3 bucket. Works with AWS S3 and any S3-compatible service (MinIO, Backblaze B2, Cloudflare R2, etc.).
+
+Configuration fields:
+- **Bucket** -- the S3 bucket name.
+- **Region** -- the AWS region (e.g. `us-east-1`). Leave empty for services that do not require it.
+- **Access Key ID / Secret Access Key** -- IAM credentials with `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, and `s3:ListBucket` on the target bucket.
+- **Endpoint URL** -- optional. Set this for S3-compatible services (e.g. `https://s3.us-west-004.backblazeb2.com`). Leave empty for AWS S3.
+- **Path prefix** -- optional folder prefix inside the bucket (e.g. `backups/`).
+
+#### FTP / SFTP
+
+Uploads archives to a remote FTP or SFTP server.
+
+Configuration fields:
+- **Host / Port** -- address of the FTP or SFTP server.
+- **Username / Password** -- credentials for authentication.
+- **Remote path** -- directory on the server where archives are stored.
+- **Protocol** -- FTP or SFTP.
+
+#### rclone
+
+Uses rclone to transfer archives, giving access to over 70 cloud and on-premise storage providers. Rclone must be enabled in Settings, and you must provide a valid `rclone.conf` (either by pasting it in Settings or bind-mounting the config file).
+
+Configuration fields:
+- **Remote name** -- the name of the rclone remote as it appears in your `rclone.conf` (e.g. `myremote`).
+- **Remote path** -- the path within the remote to store archives (e.g. `backups/`).
+
+Use the "Test Connection" button on any storage backend to verify credentials before creating jobs.
+
+### Retention policies
+
+A retention policy defines rules for automatically deleting old backups. Policies are applied per job, after each successful backup completes. They can also be run manually from the Retention page.
+
+The policy runs these steps in order:
+
+1. Collect all successful backup records for the job, sorted newest first.
+2. Always keep at least **Min Backups** records, regardless of age or count.
+3. If **Max Backups** is set and the total exceeds it, delete the oldest records beyond the limit (while still respecting Min Backups).
+4. Delete any remaining records older than **Retention Days** (while still respecting Min Backups).
+
+When a record is deleted, the corresponding file is also deleted from the storage backend. If the storage deletion fails (e.g. network error), the database record is still removed and the failure is logged.
+
+Policy fields:
+
+| Field | Description |
+|---|---|
+| Retention Days | Records older than this many days are eligible for deletion. |
+| Min Backups | The minimum number of successful backups to keep, regardless of age. |
+| Max Backups | The maximum number of successful backups to keep. Optional. Set to 0 for no limit. |
+
+### Notifications
+
+Notification channels are configured independently of jobs. A channel can subscribe to any combination of success, warning, and failure events. The global settings (notify on success, notify on warning, notify on failure) act as toggles on top of per-channel event subscriptions.
+
+#### Email (SMTP)
+
+Sends a plain text email via SMTP.
+
+Required fields:
+- **SMTP Host / Port** -- the outgoing mail server.
+- **From Address** -- the sender address.
+- **To Addresses** -- comma-separated list of recipients.
+- **Use STARTTLS** -- upgrade the connection with STARTTLS (on by default, recommended).
+- **Username / Password** -- SMTP credentials if the server requires authentication. The password is shown masked after saving; leave it masked to keep the stored value.
+
+#### Slack
+
+Sends a message to a Slack channel via an incoming webhook.
+
+Required fields:
+- **Webhook URL** -- the Slack incoming webhook URL.
+- **Channel** -- optional. Overrides the default channel configured in the webhook.
+
+#### Discord
+
+Sends an embed message via a Discord webhook.
+
+Required fields:
+- **Webhook URL** -- the Discord webhook URL from your server's channel settings.
+- **Username** -- optional display name for the webhook bot.
+- **Avatar URL** -- optional avatar image URL for the webhook bot.
+
+#### Gotify
+
+Sends a push notification to a self-hosted Gotify server.
+
+Required fields:
+- **Server URL** -- base URL of your Gotify server (e.g. `https://gotify.example.com`).
+- **App Token** -- the application token from the Gotify admin panel.
+- **Priority** -- optional. Overrides the default priority (failure=8, warning=5, success=2).
+
+#### ntfy
+
+Sends a push notification via ntfy (cloud or self-hosted).
+
+Required fields:
+- **Server URL** -- defaults to `https://ntfy.sh`. Set to your own instance URL if self-hosted.
+- **Topic** -- the ntfy topic to publish to.
+- **Access Token** -- optional. Required if the topic requires authentication.
+
+#### Generic webhook
+
+Sends a JSON payload to any URL.
+
+Required fields:
+- **URL** -- the endpoint to call.
+- **Method** -- `POST` (default), `PUT`, `PATCH` or `GET`. `GET` sends the payload fields as query parameters instead of a body.
+- **Headers** -- optional JSON object of extra request headers (e.g. for auth tokens).
+
+The URL and headers can carry credentials, so like other secrets they are shown masked after saving; leave them masked to keep the stored values.
+
+The payload structure:
+
+```json
+{
+  "source": "dvbm",
+  "event": "success",
+  "job_name": "myapp",
+  "message": "Backup completed: 142.3 MB",
+  "timestamp": "2025-05-17T02:00:01.234567+00:00"
+}
+```
+
+### Job queue and concurrency
+
+`MAX_CONCURRENT_BACKUPS` (default: 1) controls how many jobs run at the same time. When a job is triggered and the limit is already reached, it enters a queue and waits until a slot opens.
+
+The Job Queue page in the UI shows all jobs that are currently running or waiting in the queue. It polls every 3 seconds while jobs are active and every 5 seconds otherwise.
+
+Jobs in the queue show as "In Queue" status. Jobs that have acquired a slot and are executing show as "Running".
+
+Each job also has an optional `timeout_seconds` field. If the job runs longer than its timeout, it is marked as failed in the database and the queue slot is released. The underlying thread cannot be killed, so it will continue in the background until it finishes or the process exits, but it will no longer block other jobs.
+
+### Restore
+
 The Restore page lists all recorded successful backups. Selecting a backup and clicking Restore:
 
 1. Downloads the archive from the storage backend to the staging directory.
@@ -570,7 +789,11 @@ All API routes require a `Bearer` token in the `Authorization` header. Get a tok
 |---|---|---|
 | `GET` | `/api/backups` | List backup records. Supports `?job_id=`, `?status=`, `?limit=`, `?offset=` query params. |
 | `GET` | `/api/backups/{id}` | Get a single backup record. |
-| `POST` | `/api/backups/{id}/restore` | Trigger a restore from this backup record. Runs in the background. |
+| `POST` | `/api/backups/{id}/restore` | Trigger a restore from this backup record. Runs in the background. Optional body `{"target": "new", "volume_map": {...}}` restores into new volumes instead of the originals. |
+| `POST` | `/api/backups/{id}/download-ticket` | Get a one-time, 60-second URL for downloading the archive in a browser. |
+| `GET` | `/api/backups/{id}/download` | Stream the archive as stored (bearer token or `?ticket=`). |
+| `GET` | `/api/restores` | List restores (queued, running and finished). Supports `?active=true`, `?backup_id=`, `?limit=`. |
+| `GET` | `/api/restores/{id}` | Get one restore's status, stage and result. |
 | `DELETE` | `/api/backups/{id}` | Delete a backup record (and its file from storage, if found). |
 | `POST` | `/api/backups/import` | Register an existing archive file as a backup record without running a restore. |
 

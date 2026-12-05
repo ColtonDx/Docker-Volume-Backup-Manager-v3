@@ -470,22 +470,128 @@ Get a single backup record.
 
 ### `POST /backups/{backup_id}/restore`
 
-Restore volumes from a backup record. Only works on `status = "success"` records.
+Restore a backup record. Only works on `status = "success"` records. The
+restore is queued (it shares the backup concurrency limit) and runs in the
+background; follow it with `GET /restores/{restore_id}`.
+
+**Request body (optional):**
+```json
+{ "target": "original" }
+```
+```json
+{ "target": "new", "volume_map": { "app_db": "app_db-restored-20261205" } }
+```
+
+- No body, or `"target": "original"`: overwrite the original volumes (the
+  behaviour of earlier versions; existing clients need no change).
+- `"target": "new"`: restore into new volumes. `volume_map` maps each volume in
+  the backup to restore to a new volume name (a subset is allowed). Names must
+  follow Docker's rule (`[A-Za-z0-9][A-Za-z0-9_.-]+`, at most 255 characters)
+  and must not exist yet: an existing volume is never overwritten this way. No
+  container is stopped or touched. Records found by an import scan do not list
+  their volumes; for those, name the volume as it appears in the archive, and
+  the restore fails before creating anything if the archive does not contain it.
 
 **Response `200`:**
 ```json
-{ "message": "Restore initiated from backup #42" }
+{
+  "message": "Restore initiated from backup #42",
+  "restore_id": 7,
+  "target": "original",
+  "volume_map": {}
+}
 ```
 
 **Response `400`:** Not a successful backup  
 **Response `404`:** Not found  
-**Response `409`:** The backup's job was deleted and the record has no stored
-container label, so the containers to stop cannot be determined safely; or the
-storage backend the archive was written to has been deleted
+**Response `409`:** Target `original` only: the backup's job was deleted and
+the record has no stored container label, so the containers to stop cannot be
+determined safely. Any target: the storage backend the archive was written to
+has been deleted. Target `new`: a volume with one of the new names already exists  
+**Response `422`:** Invalid `target`, or a missing, invalid or duplicated new volume name  
+**Response `503`:** Target `new`: Docker could not be asked whether the volume exists
 
-A restore stops the containers matching the job's label (or, once the job is
-deleted, the label stored on the record) plus any running containers the backup
-itself stopped (`containers_stopped`), and restarts them afterwards.
+A restore to the original volumes stops the containers matching the job's label
+(or, once the job is deleted, the label stored on the record) plus any running
+containers the backup itself stopped (`containers_stopped`), and restarts them
+afterwards. A restore to new volumes creates them (labelled
+`dvbm.restored-from-backup=<backup id>`), imports into them, and removes any it
+created if the restore fails.
+
+---
+
+### `POST /backups/{backup_id}/download-ticket`
+
+Get a one-time URL for downloading the backup's archive in a browser, where the
+`Authorization` header cannot be sent. The ticket in the URL is valid for 60
+seconds, for this backup only, for a single download, and is revoked by logout.
+
+**Response `200`:**
+```json
+{ "url": "/api/backups/42/download?ticket=eyJ...", "expires_in": 60 }
+```
+
+**Response `400`:** Not a completed (`success` or `warning`) backup  
+**Response `404`:** Not found, or no archive recorded  
+**Response `409`:** The archive's storage backend has been deleted
+
+---
+
+### `GET /backups/{backup_id}/download`
+
+Stream the backup archive. Authenticate with the usual bearer token or with
+`?ticket=` from `/download-ticket`. The archive is streamed from its storage
+backend (local, S3, FTP/SFTP or rclone) without being copied to disk or held in
+memory.
+
+DVBM does not encrypt archives, so the bytes are exactly the archive as stored
+(a gzip-compressed tar with one folder per volume). If archive encryption is
+ever added, this endpoint is to keep returning the stored (encrypted) archive,
+never a decrypted copy.
+
+**Response `200`:** `application/gzip`, with
+`Content-Disposition: attachment; filename="<archive name>"` and, when the
+backend reports it, `Content-Length`  
+**Response `401`:** No valid token or ticket  
+**Response `400` / `404` / `409`:** As for `/download-ticket`; `404` also when
+the archive is missing from storage  
+**Response `502`:** The storage backend could not be read
+
+Each download is logged: `info` when it starts, `success` when it completes,
+`error` or `warning` if it fails or the connection closes early.
+
+---
+
+### `GET /restores`
+
+Restores, newest first (shown in the Job Queue). Query: `active=true` for only
+queued and running restores, `backup_id=`, `limit=` (default 50, max 500).
+
+**Response `200`:** `RestoreTask[]`
+```json
+[{
+  "id": 7,
+  "backup_id": 42,
+  "job_name": "app",
+  "target": "new",
+  "volume_map": { "app_db": "app_db-restored-20261205" },
+  "status": "running",
+  "stage": "Importing volume app_db-restored-20261205 (1/1)",
+  "message": null,
+  "created_at": "2026-12-05T12:00:00",
+  "started_at": "2026-12-05T12:00:01",
+  "completed_at": null
+}]
+```
+
+`status` is `queued`, `running`, `success`, `warning` (some volumes failed) or
+`error`; `stage` describes a queued or running restore and `message` the result.
+`backup_id` becomes `null` if the backup record is later deleted.
+
+### `GET /restores/{restore_id}`
+
+**Response `200`:** `RestoreTask`  
+**Response `404`:** Not found
 
 ---
 
@@ -504,6 +610,7 @@ where it is.
 its storage backend no longer exists (`storage_missing: true`).
 
 **Response `404`:** Not found  
+**Response `409`:** A restore from this backup is queued or running  
 **Response `500`:** The remote delete failed; the record is kept
 
 ---
