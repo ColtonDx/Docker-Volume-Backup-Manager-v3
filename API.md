@@ -147,10 +147,33 @@ when they are no longer needed.
 
 Manually trigger a backup job immediately (runs in background).
 
+**Query:** `force=true` to run a job that needs attention (see below).
+
 **Response `200`:**
 ```json
 { "message": "Backup job 'my-app' triggered" }
 ```
+
+**Response `409`:** The job needs attention (`attention_reason` is set) and
+`force=true` was not given:
+`{"detail": {"code": "job_needs_attention", "message": "..."}}`
+
+---
+
+### `POST /jobs/{job_id}/acknowledge-attention`
+
+Confirm that a job flagged after an incomplete restore has been fixed. Clears
+`attention_reason` / `attention_since` and resumes its scheduled backups and
+retention.
+
+A job is flagged when a restore to the original volumes stops after a volume
+may have been written. Jobs flagged are the restored backup's job and any job
+whose backups include one of the incomplete volumes. While flagged, scheduled
+backups are skipped and retention deletes nothing for the job (a backup of
+broken data could otherwise rotate out the good backups); `GET /jobs` and
+`GET /jobs/{id}` show the reason, and manual runs need `force=true`.
+
+**Response `200`:** `{ "message": "Job 'my-app' resumed" }`
 
 ---
 
@@ -524,19 +547,30 @@ imports into them, and removes any it created if the restore fails. Only volumes
 carrying that restore's own `dvbm.restore-task` label are ever removed; any it
 cannot remove are named in the restore's result.
 
-If a restore is killed (timeout), its worker dies, or the application restarts
-during it, the restore ends as `error` and:
+A restore to the original volumes restarts its containers only if every volume
+was restored. If it fails, is killed (timeout), its worker dies, or the
+application restarts during it, it ends as `error` and:
 
-- target `original`: the containers it stopped are **left stopped**, because the
-  volumes may be half-written. DVBM helper containers still using those volumes
-  are removed. The result names the containers and the volumes that may be
-  incomplete: restore again, or start the containers by hand once the data has
-  been checked.
-- target `new`: the new volumes it created are removed (after any helper still
-  using them).
+- after a volume may have been written: the containers it stopped are **left
+  stopped**, because the volumes may be half-written. This restore's own helper
+  containers still using them are removed. The result names the containers and
+  the volumes that may be incomplete (restore again, or start the containers by
+  hand once the data has been checked), and the affected jobs are flagged as
+  needing attention (see `POST /jobs/{job_id}/acknowledge-attention`).
+- before any volume was written (e.g. while downloading or checking the
+  archive): the data is unchanged and the containers are started again.
+
+A restore to new volumes that fails or is killed removes the new volumes it
+created (after its own helpers still using them).
+
+Helper containers are labelled with this installation's id and the run that
+owns them; cleanup never removes another run's or another installation's
+helper.
 
 A backup cannot be deleted, by hand or by retention, while a restore of it is
 queued or running, and a restore cannot be queued once a deletion has started.
+A deletion's claim is released however the delete ends; one left by a killed
+process expires after 30 minutes.
 
 ---
 

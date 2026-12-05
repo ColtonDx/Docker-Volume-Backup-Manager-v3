@@ -486,7 +486,7 @@ The Restore page lists all recorded successful backups. Clicking Restore on a ba
 - **New volume(s)**: restore into new Docker volumes, one per volume in the backup (by default `<volume>-restored-<date>`; untick a volume to leave it out). The names must be valid Docker volume names and must not exist yet: an existing volume is never overwritten this way. No containers are stopped. New volumes whose import fails are removed again. Use this to inspect a backup or to recover single files without touching the running application.
 - **Download**: save the archive (`.tar.gz`, one folder per volume) to your computer. It is streamed from the storage backend exactly as stored; DVBM does not encrypt archives, so it can be opened with `tar -xzf`.
 
-If a restore to the original volumes times out or is interrupted (for example by a restart), its containers are left stopped rather than started on volumes that may be half-written; the Job Queue and Logs name the containers and volumes, so you can restore again or start them by hand. A backup with a queued or running restore is not deleted, by hand or by retention.
+A restore to the original volumes restarts the containers only when every volume was restored. If it fails, times out or is interrupted (for example by a restart) after a volume may have been written, its containers are left stopped rather than started on volumes that may be half-written; the Job Queue and Logs name the containers and volumes, so you can restore again or start them by hand. The affected jobs are flagged on the Overview and job pages: their scheduled backups and retention pause (so a backup of broken data cannot rotate out the good ones) and "Run now" asks first, until you click "I've fixed it, resume". If it fails before writing anything, the data is unchanged and the containers are started again. A backup with a queued or running restore is not deleted, by hand or by retention.
 
 Restores appear in the **Job Queue** while queued and running, with their target and current step, and stay listed with their result afterwards. They share the `MAX_CONCURRENT_BACKUPS` limit with backups. Restores and downloads are written to the Logs page. Restore does not create a new backup record.
 
@@ -794,6 +794,7 @@ All API routes require a `Bearer` token in the `Authorization` header. Get a tok
 | `POST` | `/api/backups/{id}/restore` | Trigger a restore from this backup record. Runs in the background. Optional body `{"target": "new", "volume_map": {...}}` restores into new volumes instead of the originals. |
 | `POST` | `/api/backups/{id}/download-ticket` | Get a one-time, 60-second URL for downloading the archive in a browser. |
 | `GET` | `/api/backups/{id}/download` | Stream the archive as stored (bearer token or `?ticket=`). |
+| `POST` | `/api/jobs/{id}/acknowledge-attention` | Resume a job flagged after an incomplete restore (scheduled backups and retention were paused). |
 | `GET` | `/api/restores` | List restores (queued, running and finished). Supports `?active=true`, `?backup_id=`, `?limit=`. |
 | `GET` | `/api/restores/{id}` | Get one restore's status, stage and result. |
 | `DELETE` | `/api/backups/{id}` | Delete a backup record (and its file from storage, if found). |
