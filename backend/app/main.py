@@ -20,6 +20,7 @@ from app.routers import (
     jobs,
     logs,
     notifications,
+    restores,
     rotations,
     schedules,
     settings as settings_router,
@@ -185,6 +186,57 @@ def _recover_interrupted_jobs() -> None:
         _log.warning("Interrupted-job recovery failed: %s", exc)
 
 
+def _recover_interrupted_restores() -> None:
+    """Fail restore tasks left queued or running by the last process.
+
+    Their worker died with that process. Containers a restore to the original
+    volumes had stopped are started again, as for interrupted backups.
+    """
+    import logging
+    _log = logging.getLogger(__name__)
+    try:
+        from datetime import datetime, timezone
+
+        from app.database import SessionLocal
+        from app.models import LogEntry, RestoreTask
+        from app.services.backup_service import backup_service, remove_incomplete_new_volumes
+
+        db = SessionLocal()
+        try:
+            stale = (
+                db.query(RestoreTask)
+                .filter(RestoreTask.status.in_(("queued", "running")))
+                .all()
+            )
+            for task in stale:
+                was_running = task.status == "running"
+                task.status = "error"
+                task.stage = None
+                task.message = "Interrupted by application restart"
+                task.completed_at = datetime.now(timezone.utc)
+                job_name = task.job_name or f"restore-{task.id}"
+                if was_running:
+                    backup_service._restart_recorded_containers(task, job_name)
+                    removed = remove_incomplete_new_volumes(task)
+                    if removed:
+                        task.message += f"; removed incomplete new volume(s): {', '.join(removed)}"
+                db.add(LogEntry(
+                    level="warning",
+                    job_name=job_name,
+                    message=(
+                        f"Restore from backup #{task.backup_id} was interrupted by an "
+                        "application restart"
+                    ),
+                ))
+            if stale:
+                db.commit()
+                _log.warning("Marked %d interrupted restore(s) as failed on startup", len(stale))
+        finally:
+            db.close()
+    except Exception as exc:
+        _log.warning("Interrupted-restore recovery failed: %s", exc)
+
+
 def _sweep_backup_temp_dir() -> None:
     """Remove archives left behind by an interrupted or failed run."""
     import logging
@@ -219,6 +271,7 @@ async def lifespan(app: FastAPI):
     settings.validate_secrets()
     init_db()
     _recover_interrupted_jobs()
+    _recover_interrupted_restores()
     _sweep_backup_temp_dir()
     _configure_timezone_on_startup()
     _sync_rclone_config_on_startup()
@@ -265,6 +318,8 @@ app.include_router(schedules.router, prefix="/api/schedules", tags=["schedules"]
 app.include_router(storages.router, prefix="/api/storages", tags=["storages"])
 app.include_router(rotations.router, prefix="/api/rotations", tags=["rotations"])
 app.include_router(backups.router, prefix="/api/backups", tags=["backups"])
+app.include_router(backups.download_router, prefix="/api/backups", tags=["backups"])
+app.include_router(restores.router, prefix="/api/restores", tags=["restores"])
 app.include_router(logs.router, prefix="/api/logs", tags=["logs"])
 app.include_router(notifications.router, prefix="/api/notifications", tags=["notifications"])
 app.include_router(settings_router.router, prefix="/api/settings", tags=["settings"])

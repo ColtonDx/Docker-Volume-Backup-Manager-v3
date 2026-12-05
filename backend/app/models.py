@@ -142,6 +142,46 @@ class BackupRecord(Base):
 
 
 # ---------------------------------------------------------------------------
+# Restore Tasks
+# ---------------------------------------------------------------------------
+class RestoreTask(Base):
+    """One requested restore, from queued to its final result.
+
+    Shown in the job queue while queued or running, and kept afterwards as the
+    restore's history. A new table, so Base.metadata.create_all adds it to
+    existing databases without a migration.
+    """
+
+    __tablename__ = "restore_tasks"
+    __table_args__ = (
+        Index("ix_restore_tasks_status", "status"),
+        Index("ix_restore_tasks_created_at", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # NULL once the backup record is deleted: the task stays as history, and a
+    # reused record id can never be mistaken for the one restored.
+    backup_id = Column(
+        Integer, ForeignKey("backup_records.id", ondelete="SET NULL"), nullable=True
+    )
+    job_name = Column(String, nullable=True)
+    target = Column(String, nullable=False, default="original")  # original | new
+    # JSON object {volume in the archive: new volume name}; empty for "original".
+    volume_map = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="queued")  # queued | running | success | warning | error
+    # What the restore is doing right now, e.g. "Fetching archive".
+    stage = Column(String, nullable=True)
+    message = Column(Text, nullable=True)
+    # JSON list of container names a restore to the original volumes stopped,
+    # written before stopping them, so they can be restarted if the worker is
+    # killed (timeout) or the application restarts mid-restore.
+    containers_stopped = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------------------
 # Log Entries
 # ---------------------------------------------------------------------------
 class LogEntry(Base):

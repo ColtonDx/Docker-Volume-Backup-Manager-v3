@@ -192,6 +192,69 @@ class DockerService:
             logger.error("Failed to get volume path for %s: %s", volume_name, exc)
             return None
 
+    def volume_exists(self, volume_name: str) -> bool:
+        """True if a volume named *volume_name* exists.
+
+        Raises RuntimeError when Docker is unreachable or the answer is unknown:
+        callers use this to refuse overwriting, so "unknown" must not read as
+        "does not exist".
+        """
+        if not self.client:
+            raise RuntimeError("Docker is not available")
+        import docker
+
+        try:
+            self.client.volumes.get(volume_name)
+            return True
+        except docker.errors.NotFound:
+            return False
+        except Exception as exc:
+            raise RuntimeError(f"Could not check whether volume {volume_name} exists: {exc}")
+
+    def create_volume(self, volume_name: str, labels: dict[str, str] | None = None) -> None:
+        """Create a new named volume. Raises if it already exists or Docker fails.
+
+        Docker's create call returns an existing volume of the same name
+        without error, so existence is checked first; this never hands back a
+        volume someone else is using.
+        """
+        if self.volume_exists(volume_name):
+            raise RuntimeError(f"volume {volume_name} already exists")
+        self.client.volumes.create(name=volume_name, labels=labels or {})
+        logger.info("Created volume %s", volume_name)
+
+    def remove_volume_if_labelled(self, volume_name: str, key: str, value: str) -> bool:
+        """Remove *volume_name* only if it carries label *key*=*value*.
+
+        Used to clean up after a killed restore: the label marks the volumes
+        that restore created, so nothing else is ever removed.
+        """
+        if not self.client:
+            return False
+        import docker
+
+        try:
+            vol = self.client.volumes.get(volume_name)
+        except docker.errors.NotFound:
+            return False
+        if (vol.attrs.get("Labels") or {}).get(key) != value:
+            return False
+        vol.remove(force=True)
+        logger.info("Removed incomplete volume %s", volume_name)
+        return True
+
+    def remove_volume(self, volume_name: str) -> None:
+        """Remove a volume. Only used for volumes DVBM itself just created."""
+        if not self.client:
+            return
+        import docker
+
+        try:
+            self.client.volumes.get(volume_name).remove(force=True)
+            logger.info("Removed volume %s", volume_name)
+        except docker.errors.NotFound:
+            pass
+
     # ------------------------------------------------------------------
     # Volume export / import (works from inside a container)
     # ------------------------------------------------------------------

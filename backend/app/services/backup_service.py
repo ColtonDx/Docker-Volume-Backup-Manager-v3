@@ -115,10 +115,41 @@ def _run_backup_entry(job_id: int, record_id: int | None = None) -> None:
     backup_service._run_backup(job_id, record_id)
 
 
-def _run_restore_entry(backup_id: int) -> None:
+def _run_restore_entry(backup_id: int, task_id: int | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     from app.services.backup_service import backup_service
-    backup_service._run_restore(backup_id)
+    backup_service._run_restore(backup_id, task_id)
+
+
+# Label on volumes a restore-to-new created, holding its RestoreTask id, so a
+# killed or interrupted restore's incomplete volumes can be removed without any
+# risk of touching a volume it did not create.
+RESTORE_TASK_LABEL = "dvbm.restore-task"
+
+
+def remove_incomplete_new_volumes(task) -> list[str]:
+    """Remove the new volumes an unfinished restore task created. Returns their names."""
+    from app.services.docker_service import docker_service
+
+    if task is None or task.target != "new":
+        return []
+    try:
+        volume_map = json.loads(task.volume_map or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    removed = []
+    for dest in volume_map.values():
+        try:
+            if docker_service.remove_volume_if_labelled(dest, RESTORE_TASK_LABEL, str(task.id)):
+                removed.append(dest)
+        except Exception as exc:
+            logger.warning("Could not remove incomplete volume %s: %s", dest, exc)
+    return removed
+
+
+def describe_volume_map(volume_map: dict[str, str]) -> str:
+    """``a -> b, c -> d``, for logs and messages about a restore to new volumes."""
+    return ", ".join(f"{src} -> {dest}" for src, dest in volume_map.items())
 
 
 class BackupService:
@@ -158,9 +189,15 @@ class BackupService:
         thread = threading.Thread(target=self._do_backup, args=(job_id,), daemon=True)
         thread.start()
 
-    def restore_backup(self, backup_id: int) -> None:
-        """Restore from a backup record. Runs in a background thread."""
-        thread = threading.Thread(target=self._do_restore, args=(backup_id,), daemon=True)
+    def restore_backup(self, backup_id: int, task_id: int | None = None) -> None:
+        """Restore from a backup record. Runs in a background thread.
+
+        *task_id* is the RestoreTask describing the target and tracking
+        progress; it waits as "queued" until the concurrency slot is free.
+        """
+        thread = threading.Thread(
+            target=self._do_restore, args=(backup_id, task_id), daemon=True
+        )
         thread.start()
 
     # ------------------------------------------------------------------
@@ -178,11 +215,33 @@ class BackupService:
                 with self._queue_lock:
                     self._active.discard(job_id)
 
-    def _do_restore(self, backup_id: int) -> None:
+    def _do_restore(self, backup_id: int, task_id: int | None = None) -> None:
         with self._semaphore:
-            self._run_with_timeout(backup_id, kind="restore")
+            self._mark_task_running(task_id)
+            self._run_with_timeout(backup_id, kind="restore", task_id=task_id)
 
-    def _run_with_timeout(self, entity_id: int, kind: str) -> None:
+    @staticmethod
+    def _mark_task_running(task_id: int | None) -> None:
+        """Move a restore task from queued to running once it holds the slot."""
+        from app.database import SessionLocal
+        from app.models import RestoreTask
+
+        if task_id is None:
+            return
+        db = SessionLocal()
+        try:
+            task = db.get(RestoreTask, task_id)
+            if task is not None and task.status == "queued":
+                task.status = "running"
+                task.stage = "Starting"
+                task.started_at = datetime.now(timezone.utc)
+                db.commit()
+        except Exception as exc:
+            logger.warning("Could not mark restore task %s running: %s", task_id, exc)
+        finally:
+            db.close()
+
+    def _run_with_timeout(self, entity_id: int, kind: str, task_id: int | None = None) -> None:
         """Run a backup or restore in a child thread, enforcing a per-job timeout.
 
         Resolves timeout from (in priority order):
@@ -227,7 +286,7 @@ class BackupService:
         # APScheduler, held locks — risks deadlocks in the child. spawn gives a
         # clean interpreter that rebuilds its own DB/Docker state.
         ctx = multiprocessing.get_context("spawn")
-        args = (entity_id, record_id) if kind == "backup" else (entity_id,)
+        args = (entity_id, record_id) if kind == "backup" else (entity_id, task_id)
         worker = ctx.Process(target=target, args=args, daemon=True)
         try:
             worker.start()
@@ -237,6 +296,10 @@ class BackupService:
                 # Never started, so it stopped nothing.
                 self._mark_backup_incomplete(
                     record_id, f"Could not start worker process: {exc}", restart_containers=False
+                )
+            else:
+                self._mark_restore_incomplete(
+                    task_id, f"Could not start worker process: {exc}", restart_containers=False
                 )
             return
         worker.join(timeout)
@@ -256,6 +319,8 @@ class BackupService:
                 worker.join()
             if kind == "backup":
                 self._mark_backup_incomplete(record_id, f"Job timed out after {timeout}s")
+            else:
+                self._mark_restore_incomplete(task_id, f"Job timed out after {timeout}s")
         elif worker.exitcode not in (0, None):
             # Worker died abnormally (crash/OOM/kill) without recording a result.
             logger.error(
@@ -266,12 +331,20 @@ class BackupService:
                 self._mark_backup_incomplete(
                     record_id, f"Worker process exited abnormally (code {worker.exitcode})"
                 )
+            else:
+                self._mark_restore_incomplete(
+                    task_id, f"Worker process exited abnormally (code {worker.exitcode})"
+                )
         elif kind == "backup":
             # Exited normally; a worker that did its job has already moved the
             # record out of 'running'. If it has not (for whatever reason), do
             # not leave a phantom running record that blocks deleting the job.
             self._mark_backup_incomplete(
                 record_id, "Worker ended without recording a result", restart_containers=False
+            )
+        else:
+            self._mark_restore_incomplete(
+                task_id, "Worker ended without recording a result", restart_containers=False
             )
 
     @staticmethod
@@ -663,9 +736,20 @@ class BackupService:
     # Restore execution
     # ------------------------------------------------------------------
 
-    def _run_restore(self, backup_id: int) -> None:
+    def _run_restore(self, backup_id: int, task_id: int | None = None) -> None:
+        """Restore *backup_id*, as described by RestoreTask *task_id*.
+
+        Without a task (older callers) this is a restore to the original
+        volumes. With one, the task says the target and is kept current, so the
+        job queue shows its stage and final result.
+
+        Target "original" stops the containers using the volumes, overwrites
+        the volumes and restarts the containers. Target "new" creates the new
+        volumes named in the task's volume_map and imports into those only: no
+        container is stopped and no existing volume is touched.
+        """
         from app.database import SessionLocal
-        from app.models import BackupRecord
+        from app.models import BackupRecord, RestoreTask
         from app.services.docker_service import docker_service
         from app.services.storage_service import storage_service
         from app.services.notification_service import notification_service
@@ -675,27 +759,62 @@ class BackupService:
         stopped: list[str] = []
         local_archive: Path | None = None
         job_name = "System"
+        task = None
+        new_target = False
+        volume_map: dict[str, str] = {}
+        created_volumes: list[str] = []
+        target_desc = ""
 
         try:
+            if task_id is not None:
+                task = db.get(RestoreTask, task_id)
+                if task is not None:
+                    new_target = task.target == "new"
+                    if new_target:
+                        volume_map = json.loads(task.volume_map or "{}")
+                    self._set_task(
+                        db, task, status="running", stage="Starting",
+                        started_at=task.started_at or datetime.now(timezone.utc),
+                    )
+
             record = db.get(BackupRecord, backup_id)
             if not record:
                 logger.error("Backup record %d not found", backup_id)
+                if task is not None:
+                    self._set_task(
+                        db, task, status="error", stage=None,
+                        message=f"Backup record #{backup_id} not found",
+                        completed_at=datetime.now(timezone.utc),
+                    )
                 return
 
             # The job may have been deleted since; its records are kept, with
             # the job's name, label and storage stored on the record itself.
             job_name = record.display_job_name or "unknown"
+            if task is not None and not task.job_name:
+                self._set_task(db, task, job_name=job_name)
 
-            label = restore_label(record)
-            if label is None:
-                raise RuntimeError(RESTORE_NO_LABEL_MESSAGE)
-
-            self._log(db, "info", job_name, f"Restore started from backup #{backup_id}")
+            if new_target:
+                if not volume_map:
+                    raise RuntimeError("No new volume names were given for this restore")
+                target_desc = describe_volume_map(volume_map)
+                self._log(
+                    db, "info", job_name,
+                    f"Restore started from backup #{backup_id} into new volume(s): {target_desc}",
+                )
+                label = None
+            else:
+                label = restore_label(record)
+                if label is None:
+                    raise RuntimeError(RESTORE_NO_LABEL_MESSAGE)
+                self._log(db, "info", job_name, f"Restore started from backup #{backup_id}")
 
             # 1. Download archive from storage
+            self._set_task(db, task, stage="Fetching archive from storage")
             temp_dir = settings.BACKUP_TEMP_DIR
             temp_dir.mkdir(parents=True, exist_ok=True)
-            local_archive = temp_dir / f"restore_{backup_id}.tar.gz"
+            suffix = f"_{task_id}" if task_id is not None else ""
+            local_archive = temp_dir / f"restore_{backup_id}{suffix}.tar.gz"
 
             if record.storage_path:
                 # Only the record's own storage: the job's current one is not
@@ -712,10 +831,71 @@ class BackupService:
             else:
                 raise FileNotFoundError("No backup archive found for restore")
 
+            if new_target:
+                # Containers using the original volumes are left alone.
+                def _prepare_new_volumes(split) -> None:
+                    missing = [src for src in volume_map if src not in split.volumes]
+                    if missing:
+                        raise RuntimeError(
+                            "The archive does not contain volume(s): " + ", ".join(missing)
+                        )
+                    # Checked again here, under the concurrency slot, in case a
+                    # volume of that name appeared since the request.
+                    for dest in volume_map.values():
+                        if docker_service.volume_exists(dest):
+                            raise RuntimeError(
+                                f"A volume named {dest} already exists; it was not "
+                                "touched and nothing was restored"
+                            )
+                    for dest in volume_map.values():
+                        docker_service.create_volume(
+                            dest,
+                            labels={
+                                "dvbm.restored-from-backup": str(backup_id),
+                                RESTORE_TASK_LABEL: str(task_id) if task_id is not None else "",
+                            },
+                        )
+                        created_volumes.append(dest)
+
+                failed = self._import_archive(
+                    db, task, job_name, local_archive,
+                    wanted=set(volume_map),
+                    dest_for=volume_map.__getitem__,
+                    unexpected_message="Not restoring volume(s) not selected for this restore",
+                    before_import=_prepare_new_volumes,
+                )
+                failed_dests = [volume_map[v] for v in failed]
+                # A new volume whose import failed is incomplete; it was created
+                # by this restore and nothing else uses it.
+                for dest in failed_dests:
+                    try:
+                        docker_service.remove_volume(dest)
+                        created_volumes.remove(dest)
+                    except Exception as rm_exc:
+                        logger.warning("Could not remove incomplete volume %s: %s", dest, rm_exc)
+
+                if failed:
+                    msg = (
+                        "Restore partially failed: could not import into new volume(s): "
+                        + ", ".join(failed_dests)
+                        + " (removed). Restored: "
+                        + (describe_volume_map({k: v for k, v in volume_map.items() if k not in failed}) or "none")
+                    )
+                    self._finish_task(db, task, "warning", msg)
+                    self._log(db, "warning", job_name, msg)
+                    notification_service.notify_event("failure", job_name, msg)
+                else:
+                    msg = f"Restore completed from backup #{backup_id} into new volume(s): {target_desc}"
+                    self._finish_task(db, task, "success", msg)
+                    self._log(db, "success", job_name, msg)
+                    notification_service.notify_event("success", job_name, msg)
+                return
+
             # 2. Stop containers
+            self._set_task(db, task, stage="Stopping containers")
             label_key, label_value = label
             containers = docker_service.find_containers_by_label(label_key, label_value)
-            running_ids = [c["id"] for c in containers if c["status"] == "running"]
+            running = {c["id"]: c["name"] for c in containers if c["status"] == "running"}
             # Also the containers this backup stopped, by name: they used these
             # volumes then, and still may if their label has changed since.
             try:
@@ -726,58 +906,35 @@ class BackupService:
                 # all=False: only running containers, and not served from the
                 # list cache, so the status is current.
                 for c in docker_service.list_containers(all=False):
-                    if c["name"] in recorded_names and c["id"] not in running_ids:
-                        running_ids.append(c["id"])
-            stopped = docker_service.stop_containers(running_ids)
+                    if c["name"] in recorded_names and c["id"] not in running:
+                        running[c["id"]] = c["name"]
+            # Recorded before stopping, so a killed worker's containers can be
+            # brought back by the parent or at startup.
+            self._set_task(db, task, containers_stopped=json.dumps(sorted(running.values())))
+            stopped = docker_service.stop_containers(list(running))
 
             # 3. Split the archive per volume and import via helper containers
-            import tempfile
-            from app.services.tar_utils import split_archive
-            with tempfile.TemporaryDirectory(prefix="bb_restore_", dir=str(temp_dir)) as work_dir:
-                # Only restore volumes this record actually backed up. Without
-                # this, a crafted or corrupt archive can name any volume on the
-                # host and import_volume will wipe it.
-                # Records created by discovery (POST /api/backups/import) have
-                # no recorded volume list, so there is nothing to scope against
-                # and the archive's own directories are used as-is.
-                expected = set(json.loads(record.volumes_backed_up or "[]"))
-                # Checks the whole archive before any volume is touched.
-                split = split_archive(str(local_archive), work_dir, expected or None)
-
-                if split.unexpected:
-                    self._log(
-                        db, "warning", job_name,
-                        "Skipping volume(s) not listed in this backup record: "
-                        f"{', '.join(split.unexpected)}",
-                    )
-                if split.skipped:
-                    self._log(
-                        db, "warning", job_name,
-                        f"Skipped {len(split.skipped)} device node(s) or unsupported entries in the archive",
-                        ", ".join(split.skipped[:20]),
-                    )
-
-                if not split.volumes:
-                    raise RuntimeError(
-                        "Archive contains no volumes matching this backup record"
-                    )
-
-                failed_volumes = []
-                for vol_name, vol_tar in split.volumes.items():
-                    ok = docker_service.import_volume(
-                        vol_name, vol_tar, split.roots.get(vol_name)
-                    )
-                    if ok:
-                        logger.info("Restored volume %s", vol_name)
-                    else:
-                        logger.warning("Failed to restore volume %s", vol_name)
-                        failed_volumes.append(vol_name)
+            # Only restore volumes this record actually backed up. Without
+            # this, a crafted or corrupt archive can name any volume on the
+            # host and import_volume will wipe it.
+            # Records created by discovery (POST /api/backups/import) have
+            # no recorded volume list, so there is nothing to scope against
+            # and the archive's own directories are used as-is.
+            expected = set(json.loads(record.volumes_backed_up or "[]"))
+            failed_volumes = self._import_archive(
+                db, task, job_name, local_archive,
+                wanted=expected or None,
+                dest_for=lambda v: v,
+                unexpected_message="Skipping volume(s) not listed in this backup record",
+            )
 
             if failed_volumes:
                 msg = f"Restore partially failed: could not import volumes: {', '.join(failed_volumes)}"
+                self._finish_task(db, task, "warning", msg)
                 self._log(db, "warning", job_name, msg)
                 notification_service.notify_event("failure", job_name, msg)
             else:
+                self._finish_task(db, task, "success", f"Restore completed from backup #{backup_id}")
                 self._log(db, "success", job_name, f"Restore completed from backup #{backup_id}")
                 notification_service.notify_event("success", job_name, f"Restore completed from backup #{backup_id}")
 
@@ -787,12 +944,27 @@ class BackupService:
                 db.rollback()
             except Exception as rb_exc:
                 logger.warning("Rollback after restore failure failed: %s", rb_exc)
+            # New volumes this failed restore created are incomplete or
+            # unverified; they are ours alone, so they go.
+            for dest in created_volumes:
+                try:
+                    docker_service.remove_volume(dest)
+                except Exception as rm_exc:
+                    logger.warning("Could not remove volume %s after failed restore: %s", dest, rm_exc)
+            if new_target and target_desc:
+                msg = f"Restore into new volume(s) {target_desc} failed: {exc}"
+            else:
+                msg = f"Restore failed: {exc}"
             try:
-                self._log(db, "error", job_name, f"Restore failed: {exc}")
+                self._finish_task(db, task, "error", msg)
+            except Exception as task_exc:
+                logger.error("Could not record restore failure on its task: %s", task_exc)
+            try:
+                self._log(db, "error", job_name, msg)
             except Exception as log_exc:
                 logger.error("Could not write restore failure log: %s", log_exc)
             try:
-                notification_service.notify_event("failure", job_name, f"Restore failed: {exc}")
+                notification_service.notify_event("failure", job_name, msg)
             except Exception as notify_exc:
                 logger.error("Restore failure notification failed: %s", notify_exc)
         finally:
@@ -810,6 +982,113 @@ class BackupService:
                 except Exception as cleanup_exc:
                     logger.warning("Could not remove restore archive: %s", cleanup_exc)
 
+            db.close()
+
+    def _import_archive(
+        self, db, task, job_name: str, local_archive: Path, *,
+        wanted: set[str] | None, dest_for, unexpected_message: str, before_import=None,
+    ) -> list[str]:
+        """Split *local_archive* per volume and import each into ``dest_for(volume)``.
+
+        The whole archive is checked before any volume is touched, then
+        *before_import* (if given) runs with the split result. Returns the
+        archive volume names whose import failed.
+        """
+        import tempfile
+
+        from app.config import settings
+        from app.services.docker_service import docker_service
+        from app.services.tar_utils import split_archive
+
+        self._set_task(db, task, stage="Checking archive")
+        with tempfile.TemporaryDirectory(
+            prefix="bb_restore_", dir=str(settings.BACKUP_TEMP_DIR)
+        ) as work_dir:
+            # Checks the whole archive before any volume is touched.
+            split = split_archive(str(local_archive), work_dir, wanted)
+
+            if split.unexpected:
+                self._log(
+                    db, "warning", job_name,
+                    f"{unexpected_message}: {', '.join(split.unexpected)}",
+                )
+            if split.skipped:
+                self._log(
+                    db, "warning", job_name,
+                    f"Skipped {len(split.skipped)} device node(s) or unsupported entries in the archive",
+                    ", ".join(split.skipped[:20]),
+                )
+
+            if not split.volumes:
+                raise RuntimeError("Archive contains no volumes matching this backup record")
+
+            if before_import is not None:
+                before_import(split)
+
+            failed: list[str] = []
+            total = len(split.volumes)
+            for i, (vol_name, vol_tar) in enumerate(split.volumes.items(), 1):
+                dest = dest_for(vol_name)
+                self._set_task(db, task, stage=f"Importing volume {dest} ({i}/{total})")
+                ok = docker_service.import_volume(dest, vol_tar, split.roots.get(vol_name))
+                if ok:
+                    logger.info("Restored volume %s into %s", vol_name, dest)
+                else:
+                    logger.warning("Failed to restore volume %s into %s", vol_name, dest)
+                    failed.append(vol_name)
+            return failed
+
+    # ------------------------------------------------------------------
+    # Restore task bookkeeping
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _set_task(db, task, **fields) -> None:
+        """Update and commit fields on a RestoreTask (no-op without one)."""
+        if task is None:
+            return
+        for key, value in fields.items():
+            setattr(task, key, value)
+        db.commit()
+
+    def _finish_task(self, db, task, status: str, message: str) -> None:
+        self._set_task(
+            db, task, status=status, stage=None, message=message,
+            completed_at=datetime.now(timezone.utc),
+        )
+
+    def _mark_restore_incomplete(
+        self, task_id: int | None, message: str, restart_containers: bool = True
+    ) -> None:
+        """Fail a restore task whose worker did not record a result.
+
+        Mirrors _mark_backup_incomplete. restart_containers=False when the
+        worker exited on its own, since its finally block restarted what it
+        stopped.
+        """
+        from app.database import SessionLocal
+        from app.models import LogEntry, RestoreTask
+        from app.services.notification_service import notification_service
+
+        if task_id is None:
+            return
+        db = SessionLocal()
+        try:
+            task = db.get(RestoreTask, task_id)
+            if task is not None and task.status in ("queued", "running"):
+                job_name = task.job_name or f"restore-{task_id}"
+                removed = remove_incomplete_new_volumes(task)
+                if removed:
+                    message += f"; removed incomplete new volume(s): {', '.join(removed)}"
+                self._finish_task(db, task, "error", f"Restore failed: {message}")
+                db.add(LogEntry(level="error", job_name=job_name, message=f"Restore failed: {message}"))
+                db.commit()
+                if restart_containers:
+                    self._restart_recorded_containers(task, job_name)
+                notification_service.notify_event("failure", job_name, f"Restore failed: {message}")
+        except Exception as exc:
+            logger.error("Failed to mark incomplete restore: %s", exc)
+        finally:
             db.close()
 
     # ------------------------------------------------------------------
