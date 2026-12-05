@@ -246,6 +246,41 @@ export interface MessageResponse {
   message: string;
 }
 
+// Restores
+export type RestoreTarget = "original" | "new";
+
+export interface RestoreRequest {
+  target: RestoreTarget;
+  /** Volume in the backup -> new volume name. Required for target "new". */
+  volume_map?: Record<string, string>;
+}
+
+export interface RestoreResponse extends MessageResponse {
+  restore_id: number;
+  target: RestoreTarget;
+  volume_map: Record<string, string>;
+}
+
+export interface RestoreTask {
+  id: number;
+  /** null once the backup record has been deleted. */
+  backup_id: number | null;
+  job_name: string;
+  target: RestoreTarget;
+  volume_map: Record<string, string>;
+  status: "queued" | "running" | "success" | "warning" | "error";
+  stage: string | null;
+  message: string | null;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface DownloadTicket {
+  url: string;
+  expires_in: number;
+}
+
 export interface TestResponse {
   success: boolean;
   message: string;

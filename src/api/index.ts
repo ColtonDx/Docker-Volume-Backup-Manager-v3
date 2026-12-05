@@ -10,9 +10,13 @@ import type {
   DashboardStats,
   ImportBackupsResponse,
   DeleteBackupResponse,
+  DownloadTicket,
   JobDetailStats,
   LogEntry,
   MessageResponse,
+  RestoreRequest,
+  RestoreResponse,
+  RestoreTask,
   NotificationChannel,
   NotificationChannelCreate,
   NotificationChannelUpdate,
@@ -103,7 +107,20 @@ export const fetchBackups = (params?: { job_id?: number; status?: string; limit?
   return api.get<BackupRecord[]>(`/backups${qs ? `?${qs}` : ""}`);
 };
 export const fetchBackup = (id: number) => api.get<BackupRecord>(`/backups/${id}`);
-export const restoreBackup = (id: number) => api.post<MessageResponse>(`/backups/${id}/restore`);
+/** Without a body this restores over the original volumes, as before. */
+export const restoreBackup = (id: number, body?: RestoreRequest) =>
+  api.post<RestoreResponse>(`/backups/${id}/restore`, body);
+export const createDownloadTicket = (id: number) =>
+  api.post<DownloadTicket>(`/backups/${id}/download-ticket`);
+
+// ---- Restores (job queue) -----------------------------------------------
+export const fetchRestores = (params?: { active?: boolean; limit?: number }) => {
+  const q = new URLSearchParams();
+  if (params?.active) q.set("active", "true");
+  if (params?.limit) q.set("limit", String(params.limit));
+  const qs = q.toString();
+  return api.get<RestoreTask[]>(`/restores${qs ? `?${qs}` : ""}`);
+};
 export const deleteBackup = (id: number) => api.delete<DeleteBackupResponse>(`/backups/${id}`);
 export const importBackups = (jobId: number) => api.post<ImportBackupsResponse>(`/backups/import?job_id=${jobId}`);
 

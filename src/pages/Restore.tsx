@@ -33,8 +33,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { fetchBackups, restoreBackup, deleteBackup, fetchJobs, importBackups } from "@/api";
-import type { BackupRecord } from "@/api/types";
+import { fetchBackups, restoreBackup, deleteBackup, fetchJobs, importBackups, createDownloadTicket } from "@/api";
+import type { BackupRecord, RestoreRequest } from "@/api/types";
+import { RestoreDialog } from "@/components/RestoreDialog";
 
 function formatSize(bytes: number | null): string {
   if (!bytes) return "—";
@@ -63,7 +64,7 @@ export default function Restore() {
   const [volumeFilter, setVolumeFilter] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
-  const [restoreId, setRestoreId] = useState<number | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<BackupRecord | null>(null);
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importJobId, setImportJobId] = useState<string>("");
@@ -110,10 +111,28 @@ export default function Restore() {
   }, [backups]);
 
   const restoreMutation = useMutation({
-    mutationFn: restoreBackup,
-    onSuccess: (_, id) => {
-      toast.success(`Restore initiated from backup #${id}`);
+    mutationFn: ({ id, body }: { id: number; body: RestoreRequest }) => restoreBackup(id, body),
+    onSuccess: (res) => {
+      toast.success(res.message, { description: "Follow its progress in the Job Queue." });
       queryClient.invalidateQueries({ queryKey: ["backups"] });
+      queryClient.invalidateQueries({ queryKey: ["logs"] });
+      queryClient.invalidateQueries({ queryKey: ["restores"] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  // A browser download cannot send the auth header, so ask for a one-time
+  // link first; the browser then streams the file straight to disk.
+  const downloadMutation = useMutation({
+    mutationFn: createDownloadTicket,
+    onSuccess: (ticket, id) => {
+      const a = document.createElement("a");
+      a.href = ticket.url;
+      a.rel = "noopener";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast.success(`Downloading backup #${id}`);
       queryClient.invalidateQueries({ queryKey: ["logs"] });
     },
     onError: (err: Error) => toast.error(err.message),
@@ -381,7 +400,7 @@ export default function Restore() {
                           size="sm"
                           className="gap-1.5 border-border"
                           disabled={restoreMutation.isPending}
-                          onClick={() => setRestoreId(backup.id)}
+                          onClick={() => setRestoreTarget(backup)}
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                           Restore
@@ -406,30 +425,13 @@ export default function Restore() {
         </CardContent>
       </Card>
 
-      <AlertDialog open={restoreId !== null} onOpenChange={(open) => !open && setRestoreId(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Restore Backup</AlertDialogTitle>
-            <AlertDialogDescription>
-              This will stop the matching containers, restore the volume data from this backup,
-              and restart the containers. This action will overwrite current volume data.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (restoreId) {
-                  restoreMutation.mutate(restoreId);
-                  setRestoreId(null);
-                }
-              }}
-            >
-              Restore
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <RestoreDialog
+        backup={restoreTarget}
+        onClose={() => setRestoreTarget(null)}
+        onRestore={(id, body) => restoreMutation.mutate({ id, body })}
+        onDownload={(id) => downloadMutation.mutate(id)}
+        pending={restoreMutation.isPending}
+      />
 
       <AlertDialog open={deleteId !== null} onOpenChange={(open) => !open && setDeleteId(null)}>
         <AlertDialogContent>
