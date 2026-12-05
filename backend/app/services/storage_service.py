@@ -285,16 +285,29 @@ class StorageService:
             transport.close()
 
     @staticmethod
-    @contextlib.contextmanager
-    def _ftp_connect(config: dict):
-        """Context manager that yields a connected FTP/FTP_TLS client."""
+    def _ftp_open(config: dict, timeout: float | None = None):
+        """Return a connected, logged-in FTP/FTP_TLS client."""
         from ftplib import FTP, FTP_TLS
         ftp_class = FTP_TLS if config.get("use_tls", False) else FTP
         ftp = ftp_class()
-        ftp.connect(config["host"], config.get("port", 21))
-        ftp.login(config.get("username", ""), config.get("password", ""))
-        if config.get("use_tls"):
-            ftp.prot_p()
+        if timeout is None:
+            ftp.connect(config["host"], config.get("port", 21))
+        else:
+            ftp.connect(config["host"], config.get("port", 21), timeout=timeout)
+        try:
+            ftp.login(config.get("username", ""), config.get("password", ""))
+            if config.get("use_tls"):
+                ftp.prot_p()
+        except BaseException:
+            ftp.close()
+            raise
+        return ftp
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _ftp_connect(config: dict):
+        """Context manager that yields a connected FTP/FTP_TLS client."""
+        ftp = StorageService._ftp_open(config)
         try:
             yield ftp
         finally:
@@ -552,10 +565,22 @@ class StorageService:
                 fh = stack.enter_context(sftp.open(remote_path, "rb"))
                 return ArchiveStream(fh.read, size, stack)
 
-            ftp = stack.enter_context(StorageService._ftp_connect(config))
-            if ftp.sock is not None:
-                ftp.sock.settimeout(timeout)
-            ftp.timeout = timeout  # also used for the data connection
+            ftp = StorageService._ftp_open(config, timeout=timeout)
+            state = {"complete": False}
+
+            def _close_control() -> None:
+                if state["complete"]:
+                    try:
+                        ftp.quit()
+                        return
+                    except Exception:
+                        pass
+                # Aborted transfer: the server is still busy with the RETR and
+                # would only answer QUIT after it (up to the socket timeout).
+                # Drop the connection instead.
+                ftp.close()
+
+            stack.callback(_close_control)
             ftp.voidcmd("TYPE I")
             try:
                 size = ftp.size(remote_path)
@@ -572,6 +597,7 @@ class StorageService:
                     conn.unwrap()
                 conn.close()
                 ftp.voidresp()
+                state["complete"] = True
 
             return ArchiveStream(conn.recv, int(size) if size is not None else None, stack, _finish)
         except BaseException:

@@ -21,7 +21,12 @@ class RotationService:
         from app.database import SessionLocal
         from app.models import BackupJob, BackupRecord, RetentionPolicy, LogEntry
         from app.services.storage_service import storage_service
-        from app.services.backup_claims import claim_for_delete, release_claim
+        from app.services.backup_claims import (
+            REASON_RESTORING,
+            claim_failure_reason,
+            claim_for_delete,
+            release_claim,
+        )
 
         db = SessionLocal()
         removed = 0
@@ -35,6 +40,16 @@ class RotationService:
             jobs = db.query(BackupJob).filter(BackupJob.retention_id == policy_id).all()
 
             for job in jobs:
+                if job.attention_reason:
+                    # A restore left this job's volumes incomplete: backups
+                    # taken since may hold broken data, so the older good
+                    # ones must not be rotated out until the user confirms.
+                    logger.warning("Retention: skipping job %s, it needs attention", job.name)
+                    db.add(LogEntry(
+                        level="warning", job_name=job.name,
+                        message="Retention skipped: the job needs attention after an incomplete restore",
+                    ))
+                    continue
                 records = (
                     db.query(BackupRecord)
                     .filter(
@@ -92,12 +107,13 @@ class RotationService:
                     # while a restore of it is queued or running, and no
                     # restore can be queued once it is held.
                     rec_id = rec.id
+                    # Commits the session first, so deletions made earlier in
+                    # this loop are saved even if a later one is interrupted.
                     if not claim_for_delete(db, rec_id):
-                        logger.info(
-                            "Retention: keeping backup #%s, a restore from it is queued or running",
-                            rec_id,
-                        )
-                        skipped_restoring += 1
+                        why = claim_failure_reason(db, rec_id)
+                        logger.info("Retention: keeping backup #%s, %s", rec_id, why)
+                        if why == REASON_RESTORING:
+                            skipped_restoring += 1
                         continue
                     if rec.storage_path and storage:
                         try:

@@ -6,6 +6,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { fetchDashboard } from "@/api";
+import { AttentionBanner } from "@/components/AttentionBanner";
 
 interface GaugeDisplayProps {
   value: number;
@@ -61,6 +62,7 @@ export default function Dashboard() {
   return (
     <div>
       <PageHeader title="Dashboard" description="Overview of your Docker container backup system" />
+      <AttentionBanner />
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <DataCard title="Total Backup Jobs" value={stats.total_jobs} subtitle={`${stats.active_jobs} active`} icon={Database} href="/jobs" />

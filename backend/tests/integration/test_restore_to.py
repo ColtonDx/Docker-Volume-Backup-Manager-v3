@@ -281,15 +281,19 @@ def test_download_is_byte_identical_to_the_stored_archive(
 # Killed restores, helper orphans and volume labels (real Docker)
 # ----------------------------------------------------------------------
 
-def _orphan_helper(env, volume):
-    """A running container that looks like a DVBM helper left by a killed worker."""
-    from app.services.docker_service import DockerService
+def _orphan_helper(env, volume, owner, instance=None):
+    """A running container labelled like a DVBM helper left by a killed worker."""
+    from app.services.docker_service import docker_service
+
+    labels = docker_service._helper_labels(owner)
+    if instance is not None:
+        labels[docker_service.INSTANCE_LABEL] = instance
 
     container = env.client.containers.create(
         WORKLOAD_IMAGE,
         command=["sh", "-c", 'trap "exit 0" TERM; while :; do sleep 1; done'],
         name=env.name(f"orphan-{uuid.uuid4().hex[:4]}"),
-        labels=DockerService.HELPER_LABELS,
+        labels=labels,
         volumes={volume: {"bind": "/volume_data", "mode": "rw"}},
     )
     env._containers.append(container)
@@ -315,18 +319,23 @@ def test_killed_restore_to_original_leaves_app_stopped_and_removes_orphan_helper
     app_container = env.create_workload(
         "killed-app", volumes={vol: "/d"}, labels={LABEL_KEY: f"killed-{env.run_id}"}, running=False
     )
-    helper = _orphan_helper(env, vol)
-
     task = RestoreTask(
         backup_id=None, job_name=f"killed-{env.run_id}", target="original", status="running",
         containers_stopped=json.dumps([app_container.name]), volumes_touched=json.dumps([vol]),
     )
     db.add(task)
     db.commit()
+    helper = _orphan_helper(env, vol, f"restore-{task.id}")
+    # Same volume, but another run's helper, and this task's id on another
+    # DVBM instance: neither is ours to remove.
+    other_run = _orphan_helper(env, vol, "backup-424242")
+    other_instance = _orphan_helper(env, vol, f"restore-{task.id}", instance="another-instance")
 
     backup_service._fail_unfinished_restore(task.id, "Job timed out after 1s")
 
     assert _gone(env.client, helper.id), "orphaned helper was left running"
+    assert not _gone(env.client, other_run.id), "another run's helper was removed"
+    assert not _gone(env.client, other_instance.id), "another instance's helper was removed"
     assert env.container_status(app_container) != "running", "container was restarted"
     env.client.volumes.get(vol)  # the volume itself is left for the user
     final = _task(task.id)
@@ -344,7 +353,7 @@ def test_new_volume_cleanup_removes_helper_then_only_its_own_volume(env):
     ours = _new_volume_name(env, "ours")
     labels = docker_service.create_volume(ours, labels={RESTORE_TASK_LABEL: "4242"})
     assert labels[RESTORE_TASK_LABEL] == "4242"
-    helper = _orphan_helper(env, ours)
+    helper = _orphan_helper(env, ours, "restore-4242")
 
     foreign = _new_volume_name(env, "foreign")
     env.client.volumes.create(name=foreign, labels={RESTORE_TASK_LABEL: "1"})
@@ -368,3 +377,60 @@ def test_create_volume_reports_labels_of_an_existing_volume_created_in_between(e
     with patch.object(docker_service, "volume_exists", return_value=False):
         labels = docker_service.create_volume(name, labels={RESTORE_TASK_LABEL: "2"})
     assert labels[RESTORE_TASK_LABEL] == "1"
+
+
+def test_new_volume_held_by_another_instance_is_reported_not_forced(env):
+    from app.services.backup_service import RESTORE_TASK_LABEL, remove_new_volumes
+    from app.services.docker_service import docker_service
+
+    ours = _new_volume_name(env, "held")
+    docker_service.create_volume(ours, labels={RESTORE_TASK_LABEL: "4343"})
+    foreign_helper = _orphan_helper(env, ours, "restore-4343", instance="another-instance")
+
+    removed, leftovers = remove_new_volumes([ours], 4343)
+    assert removed == [] and leftovers == [ours]
+    assert not _gone(env.client, foreign_helper.id)
+    assert docker_service.volume_exists(ours)
+
+
+def test_original_restore_failing_after_a_write_leaves_the_app_stopped(
+    env, make_storage, make_job, localfs_config
+):
+    """Real Docker: the second volume's import fails, so the app stays down and the job pauses."""
+    from app.database import SessionLocal
+    from app.models import BackupJob
+    from app.services.backup_service import backup_service
+    from app.services.docker_service import docker_service
+
+    job_name = f"rtpart-{env.run_id}"
+    vol_a = env.create_volume("rtpart-a", {"a.txt": "A\n"})
+    vol_b = env.create_volume("rtpart-b", {"b.txt": "B\n"})
+    container = env.create_workload(
+        "rtpart-app", volumes={vol_a: "/a", vol_b: "/b"}, labels={LABEL_KEY: job_name}
+    )
+    storage = make_storage(f"store-rtpart-{env.run_id}", "localfs", localfs_config)
+    job = make_job(job_name, storage, LABEL_KEY, job_name)
+    record = run_backup(job.id)
+    assert record.status == "success", record.error_message
+
+    task_id = _queue_task(record.id, None, target="original")
+    real_import = docker_service.import_volume
+
+    def fail_b(name, tar, root=None, owner=None):
+        if name == vol_b:
+            return False
+        return real_import(name, tar, root, owner=owner)
+
+    with patch.object(docker_service, "import_volume", side_effect=fail_b):
+        backup_service._run_restore(record.id, task_id)
+
+    assert env.container_status(container) != "running", "app restarted on an incomplete volume"
+    task = _task(task_id)
+    assert task.status == "error"
+    assert f"Volume(s) {vol_b} may be incomplete" in task.message
+    assert container.name in task.message
+    db = SessionLocal()
+    try:
+        assert db.get(BackupJob, job.id).attention_reason
+    finally:
+        db.close()

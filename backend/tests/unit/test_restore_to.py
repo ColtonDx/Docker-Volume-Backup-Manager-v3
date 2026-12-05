@@ -240,6 +240,19 @@ def _logs(job_name):
         db.close()
 
 
+def _job(job_id):
+    from app.database import SessionLocal
+    from app.models import BackupJob
+
+    db = SessionLocal()
+    try:
+        job = db.get(BackupJob, job_id)
+        db.expunge(job)
+        return job
+    finally:
+        db.close()
+
+
 def _task(task_id):
     from app.database import SessionLocal
     from app.models import RestoreTask
@@ -397,8 +410,10 @@ class FakeDocker:
         # name -> labels
         self.existing = {n: {} for n in existing} if not isinstance(existing, dict) else dict(existing)
         self.fail_import = set(fail_import)
-        # helper id -> volumes it mounts (orphans left by a killed import)
+        # helper id -> (owner, volumes it mounts): orphans left by a killed import
         self.helpers = dict(helpers or {})
+        self.import_owners = {}
+        self.all_containers = []  # what list_containers(all=True) returns
         self.stuck = set(stuck)  # volumes whose removal fails
         self.created, self.removed, self.imported, self.stopped = [], [], {}, []
         self.started, self.removed_helpers = [], []
@@ -412,9 +427,9 @@ class FakeDocker:
         self.created.append((name, dict(labels or {})))
         return dict(self.existing[name])
 
-    def remove_helpers_using(self, names):
+    def remove_helpers_using(self, names, owner):
         names = set(names or [])
-        gone = [h for h, vols in self.helpers.items() if vols & names]
+        gone = [h for h, (who, vols) in self.helpers.items() if who == owner and vols & names]
         for h in gone:
             del self.helpers[h]
         self.removed_helpers.extend(gone)
@@ -423,13 +438,14 @@ class FakeDocker:
     def remove_volume_if_labelled(self, name, key, value):
         if name not in self.existing or self.existing[name].get(key) != value:
             return False
-        if name in self.stuck or any(name in vols for vols in self.helpers.values()):
+        if name in self.stuck or any(name in vols for _who, vols in self.helpers.values()):
             raise RuntimeError(f"volume {name} is in use")
         del self.existing[name]
         self.removed.append(name)
         return True
 
-    def import_volume(self, name, tar_path, root=None):
+    def import_volume(self, name, tar_path, root=None, owner=None):
+        self.import_owners[name] = owner
         with tarfile.open(tar_path) as t:
             self.imported[name] = sorted(m.name for m in t.getmembers() if m.isfile())
         return name not in self.fail_import
@@ -437,8 +453,8 @@ class FakeDocker:
     def find_containers_by_label(self, *a, **k):
         return [{"id": "c1", "name": "app", "status": "running"}]
 
-    def list_containers(self, *a, **k):
-        return []
+    def list_containers(self, all=True):
+        return list(self.all_containers) if all else []
 
     def stop_containers(self, ids, *a, **k):
         self.stopped.extend(ids)
@@ -571,7 +587,7 @@ def test_worker_refuses_a_volume_created_by_someone_else_meanwhile(seeded):
 
 def test_worker_removes_helper_holding_a_failed_new_volume(seeded):
     tid = _queue_task(seeded["record"], volume_map={"db": "db-copy", "files": "files-copy"})
-    fake = FakeDocker(fail_import={"files-copy"}, helpers={"h1": {"files-copy"}})
+    fake = FakeDocker(fail_import={"files-copy"}, helpers={"h1": (f"restore-{tid}", {"files-copy"})})
     _run(seeded["record"], tid, fake)
     assert fake.removed_helpers == ["h1"] and fake.removed == ["files-copy"]
     assert _task(tid).status == "warning"
@@ -698,8 +714,12 @@ def test_killed_restore_to_original_leaves_containers_stopped(seeded):
 
     tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
     _set_running(tid, containers_stopped=json.dumps(["app"]), volumes_touched=json.dumps(["db", "files"]))
-    # An orphaned helper still clearing "db", and an unrelated one.
-    fake = FakeDocker(existing={"db", "files"}, helpers={"h-db": {"db"}, "h-other": {"elsewhere"}})
+    # This restore's orphaned helper still clearing "db", and another run's
+    # helper on the same volume (never ours to remove).
+    fake = FakeDocker(existing={"db", "files"}, helpers={
+        "h-db": (f"restore-{tid}", {"db"}),
+        "h-other": ("restore-999999", {"db"}),
+    })
     with patch("app.services.docker_service.docker_service", fake), \
          patch("app.services.notification_service.notification_service.notify_event") as notify:
         backup_service._fail_unfinished_restore(tid, "Job timed out after 5s")
@@ -711,22 +731,28 @@ def test_killed_restore_to_original_leaves_containers_stopped(seeded):
     assert "timed out" in task.message
     assert "Containers left stopped: app" in task.message
     assert "db, files may be incomplete" in task.message
+    assert f"paused for job(s) {seeded['job_name']}" in task.message
+    assert _job(seeded["job"]).attention_reason
     level, msg = _logs(seeded["job_name"])[-1]
     assert level == "error" and msg == task.message
     notify.assert_called_once_with("failure", seeded["job_name"], task.message)
 
 
-def test_killed_restore_before_any_write_says_so(seeded):
+def test_killed_restore_before_any_write_restarts_containers(seeded):
+    """Killed while downloading or checking the archive: the data is intact."""
     from app.services.backup_service import backup_service
 
     tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
     _set_running(tid, containers_stopped=json.dumps(["app"]))
     fake = FakeDocker()
+    fake.all_containers = [{"id": "c1", "name": "app"}]
     with patch("app.services.docker_service.docker_service", fake), \
          patch("app.services.notification_service.notification_service.notify_event"):
         backup_service._fail_unfinished_restore(tid, "Job timed out after 5s")
-    assert fake.started == []
-    assert "No volume had been written to yet" in _task(tid).message
+    assert fake.started == ["c1"]
+    message = _task(tid).message
+    assert "data is unchanged" in message and "started again" in message
+    assert _job(seeded["job"]).attention_reason is None
 
 
 def test_killed_restore_to_new_removes_only_its_own_volumes(seeded):
@@ -741,7 +767,7 @@ def test_killed_restore_to_new_removes_only_its_own_volumes(seeded):
             # Same name as a target, but another task's (or a user's) volume.
             "files-copy": {"dvbm.restore-task": "999999"},
         },
-        helpers={"h": {"db-copy"}},
+        helpers={"h": (f"restore-{tid}", {"db-copy"})},
     )
     with patch("app.services.docker_service.docker_service", fake), \
          patch("app.services.notification_service.notification_service.notify_event"):
@@ -774,12 +800,12 @@ def test_startup_marks_interrupted_restores_failed_without_restarting(seeded):
     _set_running(new)
 
     fake = FakeDocker(existing={"db": {}, "db-copy": {"dvbm.restore-task": str(new)}},
-                      helpers={"h": {"db"}})
+                      helpers={"h": (f"restore-{original}", {"db"}), "x": ("backup-1", {"db"})})
     with patch("app.services.docker_service.docker_service", fake), \
          patch("app.services.notification_service.notification_service.notify_event"):
         _recover_interrupted_restores()
     assert fake.started == []
-    assert fake.removed_helpers == ["h"]
+    assert fake.removed_helpers == ["h"] and "x" in fake.helpers
     assert fake.removed == ["db-copy"]
     assert "before it started" in _task(queued).message
     assert "Containers left stopped: app" in _task(original).message
@@ -1323,3 +1349,507 @@ def test_s3_stream_close_midway_closes_the_body(monkeypatch):
     assert next(iter(stream))
     stream.close()
     assert body.closed
+
+
+# ----------------------------------------------------------------------
+# Round 3: original restores that fail on their own
+# ----------------------------------------------------------------------
+
+def test_original_partial_failure_leaves_containers_stopped_and_pauses_the_job(seeded):
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db", "files"}, fail_import={"files"},
+                      helpers={"h": (f"restore-{tid}", {"files"}), "other": ("backup-999999", {"files"})})
+    _run(seeded["record"], tid, fake)
+
+    assert fake.stopped == ["c1"] and fake.started == []
+    assert fake.import_owners == {"db": f"restore-{tid}", "files": f"restore-{tid}"}
+    assert fake.removed_helpers == ["h"] and "other" in fake.helpers
+    task = _task(tid)
+    assert task.status == "error"
+    assert "Volume(s) files may be incomplete" in task.message
+    assert "db" not in task.message.split("may be incomplete")[0].split("Volume(s)")[1]
+    assert "Containers left stopped: app" in task.message
+    assert _job(seeded["job"]).attention_reason
+    assert _logs(seeded["job_name"])[-1] == ("error", task.message)
+
+
+def test_original_exception_between_volumes_leaves_containers_stopped(seeded):
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db", "files"})
+    real_import = fake.import_volume
+
+    def second_fails(name, tar_path, root=None, owner=None):
+        if name == "files":
+            raise RuntimeError("daemon went away")
+        return real_import(name, tar_path, root, owner)
+
+    fake.import_volume = second_fails
+    _run(seeded["record"], tid, fake)
+    assert fake.started == []
+    task = _task(tid)
+    assert task.status == "error" and "daemon went away" in task.message
+    assert "Volume(s) files may be incomplete" in task.message
+    assert "Containers left stopped: app" in task.message
+    assert _job(seeded["job"]).attention_reason
+
+
+def test_original_failure_before_any_write_restarts_containers(seeded):
+    """A corrupt archive is found after the containers stop but before any import."""
+    seeded["archive"].write_bytes(b"not a tar.gz at all")
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db", "files"})
+    _run(seeded["record"], tid, fake)
+    assert fake.stopped == ["c1"] and fake.started == ["c1"]
+    assert fake.imported == {}
+    task = _task(tid)
+    assert task.status == "error" and "data is unchanged" in task.message
+    assert _job(seeded["job"]).attention_reason is None
+
+
+def test_original_full_success_restarts_and_does_not_pause(seeded):
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db", "files"})
+    _run(seeded["record"], tid, fake)
+    assert fake.started == ["c1"]
+    assert _task(tid).status == "success"
+    assert _job(seeded["job"]).attention_reason is None
+
+
+def test_stage_updates_are_best_effort():
+    from types import SimpleNamespace
+
+    from app.services.backup_service import BackupService
+
+    class LockedDB:
+        rolled_back = False
+
+        def commit(self):
+            raise RuntimeError("database is locked")
+
+        def rollback(self):
+            LockedDB.rolled_back = True
+
+    BackupService._set_stage(LockedDB(), SimpleNamespace(stage=None), "Importing volume x (1/2)")
+    assert LockedDB.rolled_back
+
+
+# ----------------------------------------------------------------------
+# Round 3: jobs needing attention
+# ----------------------------------------------------------------------
+
+def _flag(job_id, reason="A restore from backup #1 left volume(s) db incomplete."):
+    from app.database import SessionLocal
+    from app.models import BackupJob
+
+    db = SessionLocal()
+    job = db.get(BackupJob, job_id)
+    job.attention_reason = reason
+    job.attention_since = datetime.now(timezone.utc)
+    db.commit()
+    db.close()
+
+
+def test_flag_jobs_for_attention_finds_jobs_by_volume(seeded):
+    from app.database import SessionLocal
+    from app.services.backup_service import flag_jobs_for_attention
+
+    db = SessionLocal()
+    try:
+        assert flag_jobs_for_attention(db, ["files"], None, "why") == [seeded["job_name"]]
+        assert flag_jobs_for_attention(db, ["unrelated-volume"], None, "why") == []
+    finally:
+        db.close()
+    assert _job(seeded["job"]).attention_reason == "why"
+
+
+def test_run_now_warns_for_a_job_needing_attention(app_client, auth_headers, seeded):
+    with patch("app.routers.jobs.backup_service.run_backup") as run:
+        assert app_client.post(f"/api/jobs/{seeded['job']}/run", headers=auth_headers).status_code == 200
+        _flag(seeded["job"])
+        res = app_client.post(f"/api/jobs/{seeded['job']}/run", headers=auth_headers)
+        assert res.status_code == 409
+        assert res.json()["detail"]["code"] == "job_needs_attention"
+        assert run.call_count == 1
+        res = app_client.post(f"/api/jobs/{seeded['job']}/run?force=true", headers=auth_headers)
+        assert res.status_code == 200 and run.call_count == 2
+
+
+def test_acknowledge_attention_resumes_the_job(app_client, auth_headers, seeded):
+    _flag(seeded["job"])
+    with patch("app.routers.jobs.docker_service.find_containers_by_label", return_value=[]):
+        job = app_client.get(f"/api/jobs/{seeded['job']}", headers=auth_headers).json()
+    assert job["attention_reason"].startswith("A restore from backup #1")
+    res = app_client.post(f"/api/jobs/{seeded['job']}/acknowledge-attention", headers=auth_headers)
+    assert res.status_code == 200
+    assert _job(seeded["job"]).attention_reason is None
+    assert _logs(seeded["job_name"])[-1][1].startswith("Marked as fixed")
+
+
+def test_scheduled_backup_is_skipped_for_a_job_needing_attention(seeded):
+    from app.services.scheduler_service import SchedulerService
+
+    with patch("app.services.backup_service.backup_service.run_backup") as run:
+        SchedulerService._run_backup(seeded["job"])
+        assert run.call_count == 1
+        _flag(seeded["job"])
+        SchedulerService._run_backup(seeded["job"])
+        assert run.call_count == 1
+    assert _logs(seeded["job_name"])[-1][0] == "warning"
+
+
+def _retention_setup(seeded, ages=(10, 20)):
+    from datetime import timedelta
+
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord, RetentionPolicy
+
+    db = SessionLocal()
+    policy = RetentionPolicy(name=f"rt-pol-{seeded['record']}-{next(_n)}", retention_days=3650,
+                             min_backups=1, max_backups=1)
+    db.add(policy)
+    db.commit()
+    db.get(BackupJob, seeded["job"]).retention_id = policy.id
+    ids = []
+    for days in ages:
+        rec = BackupRecord(
+            job_id=seeded["job"], job_name=seeded["job_name"], storage_id=seeded["storage"],
+            status="success", storage_path=f"/nowhere/{seeded['job_name']}_{days}.tar.gz",
+            started_at=datetime.now(timezone.utc) - timedelta(days=days),
+            containers_stopped="[]", volumes_backed_up="[]",
+        )
+        db.add(rec)
+        db.commit()
+        ids.append(rec.id)
+    policy_id = policy.id
+    db.close()
+    return policy_id, ids
+
+
+def _retention_teardown(seeded, policy_id, ids):
+    from app.database import SessionLocal
+    from app.models import BackupDeleteClaim, BackupJob, BackupRecord, RetentionPolicy
+
+    db = SessionLocal()
+    db.query(BackupDeleteClaim).filter(BackupDeleteClaim.backup_id.in_(ids)).delete()
+    db.query(BackupRecord).filter(BackupRecord.id.in_(ids)).delete()
+    db.get(BackupJob, seeded["job"]).retention_id = None
+    db.commit()
+    db.query(RetentionPolicy).filter(RetentionPolicy.id == policy_id).delete()
+    db.commit()
+    db.close()
+
+
+def test_retention_is_paused_for_a_job_needing_attention(seeded):
+    from app.services.rotation_service import rotation_service
+
+    policy_id, ids = _retention_setup(seeded)
+    try:
+        _flag(seeded["job"])
+        with patch("app.services.storage_service.storage_service.delete_remote") as delete_remote:
+            assert rotation_service.apply_policy(policy_id) == 0
+        delete_remote.assert_not_called()
+        assert any(
+            lvl == "warning" and "Retention skipped" in m for lvl, m in _logs(seeded["job_name"])
+        )
+    finally:
+        _retention_teardown(seeded, policy_id, ids)
+
+
+# ----------------------------------------------------------------------
+# Round 3: claims never leak
+# ----------------------------------------------------------------------
+
+def _age_claim(backup_id, minutes):
+    from datetime import timedelta
+
+    from app.database import SessionLocal
+    from app.models import BackupDeleteClaim
+
+    db = SessionLocal()
+    claim = db.get(BackupDeleteClaim, backup_id)
+    claim.created_at = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    db.commit()
+    db.close()
+
+
+def test_delete_releases_its_claim_on_any_failure(app_client, auth_headers, seeded):
+    from sqlalchemy.orm import Session
+
+    from app.database import SessionLocal
+    from app.services.backup_claims import is_claimed
+
+    with patch("app.routers.backups.storage_service.delete_remote"), \
+         patch.object(Session, "delete", side_effect=RuntimeError("db exploded")):
+        with pytest.raises(RuntimeError):
+            app_client.delete(f"/api/backups/{seeded['record']}", headers=auth_headers)
+    db = SessionLocal()
+    try:
+        assert not is_claimed(db, seeded["record"])
+    finally:
+        db.close()
+
+
+def test_stale_claims_expire(seeded):
+    from app.database import SessionLocal
+    from app.services.backup_claims import claim_for_delete, is_claimed, queue_restore_task, release_claim
+
+    db = SessionLocal()
+    try:
+        assert claim_for_delete(db, seeded["record"])
+        _age_claim(seeded["record"], 29)
+        assert is_claimed(db, seeded["record"])
+        assert queue_restore_task(db, backup_id=seeded["record"], job_name="x",
+                                  target="original", volume_map=None) is None
+        _age_claim(seeded["record"], 31)
+        assert not is_claimed(db, seeded["record"])
+        assert claim_for_delete(db, seeded["record"])  # replaces the stale one
+        release_claim(db, seeded["record"])
+        assert claim_for_delete(db, seeded["record"])
+        _age_claim(seeded["record"], 31)
+        assert queue_restore_task(db, backup_id=seeded["record"], job_name="x",
+                                  target="original", volume_map=None) is not None
+    finally:
+        release_claim(db, seeded["record"])
+        db.close()
+
+
+class _Killed(BaseException):
+    """Stands in for the worker process being killed mid-retention."""
+
+
+def test_killed_retention_commits_earlier_deletes_and_its_claim_expires(seeded):
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+    from app.services.backup_claims import is_claimed, queue_restore_task
+    from app.services.rotation_service import rotation_service
+
+    policy_id, ids = _retention_setup(seeded, ages=(10, 20, 30))
+    newest_old, middle, oldest = ids  # all three exceed max_backups=1 (the seeded record is newest)
+    calls = []
+
+    def delete_remote(storage_type, config, path):
+        calls.append(path)
+        if len(calls) == 2:
+            raise _Killed()
+
+    try:
+        with patch("app.services.storage_service.storage_service.delete_remote", side_effect=delete_remote):
+            with pytest.raises(_Killed):
+                rotation_service.apply_policy(policy_id)
+        db = SessionLocal()
+        try:
+            # The first deletion was committed by the next record's claim.
+            assert db.get(BackupRecord, newest_old) is None
+            # The record being deleted when it was killed keeps its row and an
+            # unexpired claim, which blocks restores...
+            assert db.get(BackupRecord, middle) is not None
+            assert is_claimed(db, middle)
+            assert queue_restore_task(db, backup_id=middle, job_name="x",
+                                      target="original", volume_map=None) is None
+        finally:
+            db.close()
+        # ...until it expires.
+        _age_claim(middle, 31)
+        db = SessionLocal()
+        try:
+            assert queue_restore_task(db, backup_id=middle, job_name="x",
+                                      target="original", volume_map=None) is not None
+        finally:
+            db.close()
+    finally:
+        from app.models import RestoreTask
+
+        db = SessionLocal()
+        db.query(RestoreTask).filter(RestoreTask.backup_id.in_(ids)).delete()
+        db.commit()
+        db.close()
+        _retention_teardown(seeded, policy_id, ids)
+
+
+def test_claim_failure_reasons(seeded):
+    from app.database import SessionLocal
+    from app.services.backup_claims import (
+        REASON_DELETING, REASON_GONE, REASON_RESTORING, claim_failure_reason, claim_for_delete,
+        release_claim,
+    )
+
+    db = SessionLocal()
+    try:
+        assert claim_failure_reason(db, 987654321) == REASON_GONE
+        assert claim_for_delete(db, seeded["record"])
+        assert claim_failure_reason(db, seeded["record"]) == REASON_DELETING
+        release_claim(db, seeded["record"])
+        _queue_task(seeded["record"], target="original")
+        assert claim_failure_reason(db, seeded["record"]) == REASON_RESTORING
+    finally:
+        db.close()
+
+
+def test_two_connection_race_between_delete_and_restore(seeded):
+    """Two engines (so two SQLite connections) on the same file, racing the guards."""
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.orm import sessionmaker
+
+    from app.config import settings
+    from app.database import _set_sqlite_pragmas
+    from app.models import RestoreTask
+    from app.services.backup_claims import claim_for_delete, queue_restore_task, release_claim
+
+    engines = []
+    makers = []
+    for _ in range(2):
+        eng = create_engine(f"sqlite:///{settings.db_file_path}")
+        event.listen(eng, "connect", _set_sqlite_pragmas)
+        engines.append(eng)
+        makers.append(sessionmaker(bind=eng))
+    try:
+        wins = {"claim": 0, "task": 0}
+        for _ in range(30):
+            results = {}
+            start = threading.Barrier(2)
+
+            def claim():
+                db = makers[0]()
+                try:
+                    start.wait()
+                    results["claim"] = claim_for_delete(db, seeded["record"])
+                except OperationalError:
+                    results["claim"] = False
+                finally:
+                    db.close()
+
+            def queue():
+                db = makers[1]()
+                try:
+                    start.wait()
+                    results["task"] = queue_restore_task(
+                        db, backup_id=seeded["record"], job_name="race",
+                        target="original", volume_map=None,
+                    )
+                except OperationalError:
+                    results["task"] = None
+                finally:
+                    db.close()
+
+            threads = [threading.Thread(target=claim), threading.Thread(target=queue)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not (results["claim"] and results["task"] is not None), results
+            wins["claim"] += bool(results["claim"])
+            wins["task"] += results["task"] is not None
+
+            db = makers[0]()
+            try:
+                release_claim(db, seeded["record"])
+                db.query(RestoreTask).filter(RestoreTask.backup_id == seeded["record"]).delete()
+                db.commit()
+            finally:
+                db.close()
+        assert wins["claim"] + wins["task"] > 0
+    finally:
+        for eng in engines:
+            eng.dispose()
+
+
+# ----------------------------------------------------------------------
+# Round 3: a restore that worked but could not save its result
+# ----------------------------------------------------------------------
+
+def test_new_volume_restore_keeps_volumes_when_saving_the_result_fails(seeded):
+    from app.services.backup_service import BackupService
+
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy"}, job_name=seeded["job_name"])
+    fake = FakeDocker()
+    real_finish = BackupService._finish_task
+    calls = []
+
+    def flaky_finish(self, db, task, status, message):
+        calls.append(status)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        return real_finish(self, db, task, status, message)
+
+    with patch.object(BackupService, "_finish_task", flaky_finish):
+        _run(seeded["record"], tid, fake)
+    assert fake.removed == [] and "db-copy" in fake.existing
+    assert calls == ["success", "success"]
+    assert _task(tid).status == "success"
+
+
+def test_safety_net_after_the_worker_never_removes_volumes(seeded):
+    """The worker restored, could not save its result, and ended: the finally
+    in _do_restore marks the task but keeps the new volumes."""
+    from app.services.backup_service import backup_service
+
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy"}, job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db-copy": {"dvbm.restore-task": str(tid)}})
+
+    def worker_ran_but_result_lost(entity_id, kind, task_id=None):
+        _set_running(task_id, volumes_touched=json.dumps(["db-copy"]))
+
+    with patch.object(backup_service, "_run_with_timeout", side_effect=worker_ran_but_result_lost), \
+         patch("app.services.docker_service.docker_service", fake), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._do_restore(seeded["record"], tid)
+    assert fake.removed == [] and "db-copy" in fake.existing
+    task = _task(tid)
+    assert task.status == "error" and "check its volumes" in task.message
+
+
+# ----------------------------------------------------------------------
+# Round 3: aborted FTP downloads do not wait for QUIT
+# ----------------------------------------------------------------------
+
+class _FakeFTP:
+    def __init__(self):
+        self.quit_called = self.close_called = False
+        self.data = io.BytesIO(b"z" * 5000)
+
+    def voidcmd(self, cmd):
+        return "200"
+
+    def size(self, path):
+        return 5000
+
+    def transfercmd(self, cmd):
+        ftp = self
+
+        class Conn:
+            def settimeout(self, t):
+                pass
+
+            def recv(self, n):
+                return ftp.data.read(min(n, 1000))
+
+            def close(self):
+                pass
+
+        return Conn()
+
+    def voidresp(self):
+        return "226"
+
+    def quit(self):
+        self.quit_called = True
+
+    def close(self):
+        self.close_called = True
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_ftp_stream_quits_only_after_a_complete_transfer(monkeypatch, complete):
+    from app.services.storage_service import StorageService, storage_service
+
+    fake = _FakeFTP()
+    monkeypatch.setattr(StorageService, "_ftp_open", staticmethod(lambda config, timeout=None: fake))
+    stream = storage_service.open_stream("ftp", {"host": "h"}, "/backups/x.tar.gz")
+    if complete:
+        assert len(b"".join(stream)) == 5000
+        assert fake.quit_called and not fake.close_called
+    else:
+        assert next(iter(stream))
+        stream.close()
+        assert fake.close_called and not fake.quit_called

@@ -21,8 +21,10 @@ from app.config import settings
 from app.database import SessionLocal, get_db
 from app.models import BackupJob, BackupRecord, LogEntry
 from app.services.backup_claims import (
+    REASON_GONE,
+    REASON_RESTORING,
+    claim_failure_reason,
     claim_for_delete,
-    has_active_restore,
     is_claimed,
     queue_restore_task,
     release_claim,
@@ -355,41 +357,54 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
     # Claimed in one statement that fails while a restore of this backup is
     # queued or running; restores cannot be queued while the claim exists.
     if not claim_for_delete(db, backup_id):
-        if has_active_restore(db, backup_id):
+        why = claim_failure_reason(db, backup_id)
+        if why == REASON_GONE:
+            raise HTTPException(status_code=404, detail="Backup record not found")
+        if why == REASON_RESTORING:
             raise HTTPException(
                 status_code=409,
                 detail="A restore from this backup is queued or running. Wait for it to finish before deleting it.",
             )
-        if db.get(BackupRecord, backup_id) is None:
-            raise HTTPException(status_code=404, detail="Backup record not found")
         raise HTTPException(status_code=409, detail="This backup is already being deleted")
-    record = db.get(BackupRecord, backup_id)
 
-    # Attempt to delete the file from its storage backend before removing the DB record.
-    # If the storage delete fails we abort so the user can investigate (record stays intact).
-    archive_deleted = False
-    storage_missing = False
-    if record.storage_path:
-        # The record's own storage is where the archive was written. If that
-        # backend has been deleted the archive cannot be reached from here.
-        storage = record.storage
-        storage_missing = storage is None
-        if storage:
-            config = json.loads(storage.config_json or "{}")
+    deleted = False
+    try:
+        record = db.get(BackupRecord, backup_id)
+
+        # Attempt to delete the file from its storage backend before removing the DB record.
+        # If the storage delete fails we abort so the user can investigate (record stays intact).
+        archive_deleted = False
+        storage_missing = False
+        if record.storage_path:
+            # The record's own storage is where the archive was written. If that
+            # backend has been deleted the archive cannot be reached from here.
+            storage = record.storage
+            storage_missing = storage is None
+            if storage:
+                config = json.loads(storage.config_json or "{}")
+                try:
+                    storage_service.delete_remote(storage.type, config, record.storage_path)
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to delete file from storage: {exc}",
+                    )
+                archive_deleted = True
+
+        # The claim row goes with the record (ON DELETE CASCADE).
+        db.delete(record)
+        db.commit()
+        deleted = True
+        return {"archive_deleted": archive_deleted, "storage_missing": storage_missing}
+    finally:
+        if not deleted:
+            # Every other way out (storage error, a DB error, anything) must
+            # leave the backup restorable and deletable again.
             try:
-                storage_service.delete_remote(storage.type, config, record.storage_path)
-            except Exception as exc:
+                db.rollback()
                 release_claim(db, backup_id)
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Failed to delete file from storage: {exc}",
-                )
-            archive_deleted = True
-
-    # The claim row goes with the record (ON DELETE CASCADE).
-    db.delete(record)
-    db.commit()
-    return {"archive_deleted": archive_deleted, "storage_missing": storage_missing}
+            except Exception:
+                pass  # it expires after CLAIM_TTL
 
 
 @router.post("/import")

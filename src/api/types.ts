@@ -121,6 +121,10 @@ export interface BackupJob {
   status: "active" | "running" | "queued" | "error" | "idle";
   last_run: string | null;
   next_run: string | null;
+  /** Set when a restore left this job's volumes incomplete; scheduled backups
+   * and retention are paused until acknowledged. */
+  attention_reason?: string | null;
+  attention_since?: string | null;
   created_at: string;
   updated_at: string;
 }

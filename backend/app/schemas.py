@@ -251,6 +251,10 @@ class BackupJobOut(BaseModel):
     status: str = "idle"  # filled dynamically
     last_run: str | None = None
     next_run: str | None = None
+    # Set when a restore left this job's volumes incomplete; scheduled backups
+    # and retention are paused until POST /jobs/{id}/acknowledge-attention.
+    attention_reason: str | None = None
+    attention_since: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

@@ -9,6 +9,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { fetchJobStats } from "@/api";
+import { AttentionBanner } from "@/components/AttentionBanner";
 
 function formatSize(bytes: number): string {
   if (bytes >= 1_099_511_627_776) return `${(bytes / 1_099_511_627_776).toFixed(1)} TB`;
@@ -97,6 +98,7 @@ export default function JobDetail() {
           </div>
         }
       />
+      <AttentionBanner jobId={job.id} />
 
       {/* Summary cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">

@@ -83,6 +83,12 @@ class BackupJob(Base):
     enabled = Column(Boolean, default=True)
     # Per-job timeout in seconds. NULL means use the JOB_TIMEOUT_SECONDS global default.
     timeout_seconds = Column(Integer, nullable=True)
+    # Set when a restore left this job's volumes incomplete. While set,
+    # scheduled backups and retention are paused for the job (so a backup of
+    # broken data cannot rotate out the good backups) until the user confirms
+    # it has been fixed. NULL for healthy jobs.
+    attention_reason = Column(Text, nullable=True)
+    attention_since = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 

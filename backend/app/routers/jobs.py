@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, case
 from sqlalchemy.orm import Session
 
@@ -88,6 +88,8 @@ def _enrich_job(
         "status": status,
         "last_run": last_run,
         "next_run": next_run,
+        "attention_reason": job.attention_reason,
+        "attention_since": job.attention_since,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -230,13 +232,46 @@ def delete_job(job_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{job_id}/run")
-def run_job_now(job_id: int, db: Session = Depends(get_db)):
-    """Manually trigger a backup job."""
+def run_job_now(job_id: int, force: bool = Query(False), db: Session = Depends(get_db)):
+    """Manually trigger a backup job.
+
+    If a restore left the job's volumes incomplete (attention_reason set), a
+    backup now could save broken data, so this answers 409 unless
+    ``?force=true`` confirms it.
+    """
     job = db.get(BackupJob, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.attention_reason and not force:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "job_needs_attention",
+                "message": (
+                    f"Job '{job.name}' needs attention: {job.attention_reason} "
+                    "A backup now may save incomplete data. Confirm to run it anyway."
+                ),
+            },
+        )
     backup_service.run_backup(job_id)
     return {"message": f"Backup job '{job.name}' triggered"}
+
+
+@router.post("/{job_id}/acknowledge-attention")
+def acknowledge_job_attention(job_id: int, db: Session = Depends(get_db)):
+    """The user has fixed the job's volumes: resume scheduled backups and retention."""
+    job = db.get(BackupJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.attention_reason:
+        job.attention_reason = None
+        job.attention_since = None
+        db.add(LogEntry(
+            level="info", job_name=job.name,
+            message="Marked as fixed: scheduled backups and retention resumed",
+        ))
+        db.commit()
+    return {"message": f"Job '{job.name}' resumed"}
 
 
 @router.post("/{job_id}/pause")

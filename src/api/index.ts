@@ -67,7 +67,11 @@ export const fetchJobStats = (id: number) => api.get<JobDetailStats>(`/jobs/${id
 export const createJob = (data: BackupJobCreate) => api.post<BackupJob>("/jobs", data);
 export const updateJob = (id: number, data: BackupJobUpdate) => api.put<BackupJob>(`/jobs/${id}`, data);
 export const deleteJob = (id: number) => api.delete<void>(`/jobs/${id}`);
-export const runJob = (id: number) => api.post<MessageResponse>(`/jobs/${id}/run`);
+/** `force` confirms running a job that needs attention (otherwise 409). */
+export const runJob = (id: number, force = false) =>
+  api.post<MessageResponse>(`/jobs/${id}/run${force ? "?force=true" : ""}`);
+export const acknowledgeJobAttention = (id: number) =>
+  api.post<MessageResponse>(`/jobs/${id}/acknowledge-attention`);
 export const pauseJob = (id: number) => api.post<MessageResponse>(`/jobs/${id}/pause`);
 export const resumeJob = (id: number) => api.post<MessageResponse>(`/jobs/${id}/resume`);
 

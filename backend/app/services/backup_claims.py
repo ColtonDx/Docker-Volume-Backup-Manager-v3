@@ -7,12 +7,17 @@ condition reads the other side's rows. SQLite runs write statements one at a
 time across every connection and process, so whichever comes second sees the
 first and inserts nothing. Retention runs in the backup worker process as well
 as the API process, so a lock in Python would not be enough.
+
+A claim normally lives for the seconds a remote delete takes and is released
+on every exit. One left behind by a killed process (a retention run in a
+backup worker that hit its timeout, say) expires after CLAIM_TTL, so it cannot
+block restores or deletes of that backup until the next restart.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import DateTime, Integer, String, Text, and_, delete, exists, insert, literal, select
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +25,26 @@ from sqlalchemy.exc import IntegrityError
 logger = logging.getLogger(__name__)
 
 ACTIVE_RESTORE_STATUSES = ("queued", "running")
+CLAIM_TTL = timedelta(minutes=30)
+
+REASON_RESTORING = "a restore from it is queued or running"
+REASON_DELETING = "it is already being deleted"
+REASON_GONE = "it no longer exists"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _live_claim_exists(backup_id: int):
+    from app.models import BackupDeleteClaim
+
+    return exists().where(
+        and_(
+            BackupDeleteClaim.backup_id == backup_id,
+            BackupDeleteClaim.created_at >= literal(_now() - CLAIM_TTL, DateTime()),
+        )
+    )
 
 
 def _active_restore_exists(backup_id: int):
@@ -46,6 +71,16 @@ def claim_for_delete(db, backup_id: int) -> bool:
     from app.models import BackupDeleteClaim, BackupRecord
 
     db.commit()
+    # An expired claim belongs to a process that died; it no longer counts.
+    db.execute(
+        delete(BackupDeleteClaim.__table__).where(
+            and_(
+                BackupDeleteClaim.backup_id == backup_id,
+                BackupDeleteClaim.created_at < literal(_now() - CLAIM_TTL, DateTime()),
+            )
+        )
+    )
+    db.commit()
     condition = and_(
         exists().where(BackupRecord.id == backup_id),
         ~_active_restore_exists(backup_id),
@@ -54,7 +89,7 @@ def claim_for_delete(db, backup_id: int) -> bool:
         ["backup_id", "created_at"],
         select(
             literal(backup_id, Integer()),
-            literal(datetime.now(timezone.utc), DateTime()),
+            literal(_now(), DateTime()),
         ).where(condition),
     )
     try:
@@ -75,11 +110,22 @@ def release_claim(db, backup_id: int) -> None:
 
 
 def is_claimed(db, backup_id: int) -> bool:
-    from app.models import BackupDeleteClaim
+    """True if a deletion of *backup_id* is in progress (an unexpired claim)."""
+    return bool(db.execute(select(_live_claim_exists(backup_id))).scalar())
 
-    return bool(
-        db.execute(select(exists().where(BackupDeleteClaim.backup_id == backup_id))).scalar()
-    )
+
+def claim_failure_reason(db, backup_id: int) -> str:
+    """Why claim_for_delete just returned False, for logs and API errors."""
+    from app.models import BackupRecord
+
+    db.rollback()
+    if has_active_restore(db, backup_id):
+        return REASON_RESTORING
+    if is_claimed(db, backup_id):
+        return REASON_DELETING
+    if db.get(BackupRecord, backup_id) is None:
+        return REASON_GONE
+    return REASON_DELETING
 
 
 def clear_all_claims(db) -> int:
@@ -98,12 +144,12 @@ def queue_restore_task(
     that is not being deleted. Returns the task id, or None if it was not
     inserted. Commits.
     """
-    from app.models import BackupDeleteClaim, BackupRecord, RestoreTask
+    from app.models import BackupRecord, RestoreTask
 
     db.commit()
     condition = and_(
         exists().where(and_(BackupRecord.id == backup_id, BackupRecord.status == "success")),
-        ~exists().where(BackupDeleteClaim.backup_id == backup_id),
+        ~_live_claim_exists(backup_id),
     )
     stmt = insert(RestoreTask.__table__).from_select(
         ["backup_id", "job_name", "target", "volume_map", "status", "stage", "created_at"],
@@ -114,7 +160,7 @@ def queue_restore_task(
             literal(volume_map, Text()),
             literal("queued", String()),
             literal("Waiting for a free slot", String()),
-            literal(datetime.now(timezone.utc), DateTime()),
+            literal(_now(), DateTime()),
         ).where(condition),
     )
     result = db.execute(stmt)
