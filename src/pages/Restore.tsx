@@ -1,4 +1,5 @@
-import { useState, useMemo, useCallback } from "react";
+import { useState, useMemo, useCallback, useEffect, useRef } from "react";
+import { useSearchParams } from "react-router-dom";
 import { RotateCcw, Search, RefreshCw, CheckCircle, Clock, Database, X, ArrowUp, ArrowDown, ArrowUpDown, FileUp, Trash2 } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -35,6 +36,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { fetchBackups, restoreBackup, deleteBackup, fetchJobs, importBackups } from "@/api";
 import type { BackupRecord } from "@/api/types";
+import { RESTORE_BACKUP_PARAM, backupRowId, parseBackupParam } from "@/lib/links";
 
 function formatSize(bytes: number | null): string {
   if (!bytes) return "—";
@@ -97,6 +99,24 @@ export default function Restore() {
     ), [successBackups, warningBackups]);
 
   const refetch = () => { refetchSuccess(); refetchWarning(); };
+
+  // A link from elsewhere (e.g. a job's backup history) can name one backup
+  // with ?backup=<id>: scroll to its row, highlight it and move focus there,
+  // so the next Tab reaches that row's Restore button.
+  const [searchParams] = useSearchParams();
+  const focusBackupId = parseBackupParam(searchParams.get(RESTORE_BACKUP_PARAM));
+  const scrolledFor = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusBackupId === null || isLoading || scrolledFor.current === focusBackupId) return;
+    scrolledFor.current = focusBackupId;
+    const row = document.getElementById(backupRowId(focusBackupId));
+    if (row) {
+      row.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      row.focus({ preventScroll: true });
+    } else {
+      toast.info(`Backup #${focusBackupId} is not in the list of restorable backups`);
+    }
+  }, [focusBackupId, isLoading]);
 
   // Get jobs list for the filter dropdown
   const { data: jobs = [] } = useQuery({ queryKey: ["jobs"], queryFn: fetchJobs });
@@ -348,7 +368,16 @@ export default function Restore() {
               </TableHeader>
               <TableBody>
                 {sorted.map((backup) => (
-                  <TableRow key={backup.id} className="border-border hover:bg-muted/30">
+                  <TableRow
+                    key={backup.id}
+                    id={backupRowId(backup.id)}
+                    className={`border-border hover:bg-muted/30 ${
+                      backup.id === focusBackupId
+                        ? "bg-primary/10 hover:bg-primary/15 outline outline-2 -outline-offset-2 outline-primary"
+                        : ""
+                    }`}
+                    {...(backup.id === focusBackupId ? { tabIndex: -1, "aria-current": "true" as const } : {})}
+                  >
                     <TableCell className="font-mono text-sm">#{backup.id}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-3">

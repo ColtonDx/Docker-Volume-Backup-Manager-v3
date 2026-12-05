@@ -5,7 +5,9 @@ import { DataCard } from "@/components/ui/DataCard";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { Link } from "react-router-dom";
 import { fetchDashboard } from "@/api";
+import { jobDetailPath } from "@/lib/links";
 
 interface GaugeDisplayProps {
   value: number;
@@ -113,7 +115,21 @@ export default function Dashboard() {
                         <Database className="h-4 w-4 text-muted-foreground" />
                       </div>
                       <div>
-                        <p className="font-medium text-sm">{job.job_name}</p>
+                        <p className="font-medium text-sm">
+                          {job.job_id != null ? (
+                            <Link
+                              to={jobDetailPath(job.job_id)}
+                              className="rounded-sm hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                            >
+                              {job.job_name}
+                            </Link>
+                          ) : (
+                            <>
+                              {job.job_name || "Unknown job"}
+                              <span className="ml-1 text-xs font-normal text-muted-foreground">(job deleted)</span>
+                            </>
+                          )}
+                        </p>
                         <p className="text-xs text-muted-foreground">
                           {job.volumes_backed_up?.join(", ") || "—"}
                         </p>
