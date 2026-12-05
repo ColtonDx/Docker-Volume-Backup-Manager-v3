@@ -391,24 +391,43 @@ def test_restores_list_and_delete_guard(app_client, auth_headers, seeded):
 # ----------------------------------------------------------------------
 
 class FakeDocker:
-    """Records what the restore asks Docker to do."""
+    """Records what the restore asks Docker to do; models volume labels and helpers."""
 
-    def __init__(self, existing=(), fail_import=()):
-        self.existing = set(existing)
+    def __init__(self, existing=(), fail_import=(), helpers=None, stuck=()):
+        # name -> labels
+        self.existing = {n: {} for n in existing} if not isinstance(existing, dict) else dict(existing)
         self.fail_import = set(fail_import)
+        # helper id -> volumes it mounts (orphans left by a killed import)
+        self.helpers = dict(helpers or {})
+        self.stuck = set(stuck)  # volumes whose removal fails
         self.created, self.removed, self.imported, self.stopped = [], [], {}, []
+        self.started, self.removed_helpers = [], []
 
     def volume_exists(self, name):
         return name in self.existing
 
     def create_volume(self, name, labels=None):
         assert name not in self.existing
-        self.existing.add(name)
+        self.existing[name] = dict(labels or {})
         self.created.append((name, dict(labels or {})))
+        return dict(self.existing[name])
 
-    def remove_volume(self, name):
-        self.existing.discard(name)
+    def remove_helpers_using(self, names):
+        names = set(names or [])
+        gone = [h for h, vols in self.helpers.items() if vols & names]
+        for h in gone:
+            del self.helpers[h]
+        self.removed_helpers.extend(gone)
+        return gone
+
+    def remove_volume_if_labelled(self, name, key, value):
+        if name not in self.existing or self.existing[name].get(key) != value:
+            return False
+        if name in self.stuck or any(name in vols for vols in self.helpers.values()):
+            raise RuntimeError(f"volume {name} is in use")
+        del self.existing[name]
         self.removed.append(name)
+        return True
 
     def import_volume(self, name, tar_path, root=None):
         with tarfile.open(tar_path) as t:
@@ -426,6 +445,7 @@ class FakeDocker:
         return list(ids)
 
     def start_containers(self, ids):
+        self.started.extend(ids)
         return list(ids)
 
 
@@ -528,6 +548,58 @@ def test_worker_failure_after_creating_volumes_removes_them(seeded):
     assert _logs(seeded["job_name"])[-1][0] == "error"
 
 
+def test_worker_refuses_a_volume_created_by_someone_else_meanwhile(seeded):
+    """Docker returns an existing volume from create; its label shows it is not ours."""
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy", "files": "files-copy"})
+    fake = FakeDocker()
+    real_create = fake.create_volume
+
+    def racing_create(name, labels=None):
+        if name == "files-copy":
+            fake.existing[name] = {"dvbm.restore-task": "999999"}
+            return dict(fake.existing[name])
+        return real_create(name, labels)
+
+    fake.create_volume = racing_create
+    _run(seeded["record"], tid, fake)
+    task = _task(tid)
+    assert task.status == "error" and "appeared while the restore was creating it" in task.message
+    assert fake.existing["files-copy"] == {"dvbm.restore-task": "999999"}
+    assert "files-copy" not in fake.removed and "files-copy" not in fake.imported
+    assert fake.removed == ["db-copy"]  # ours, created just before
+
+
+def test_worker_removes_helper_holding_a_failed_new_volume(seeded):
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy", "files": "files-copy"})
+    fake = FakeDocker(fail_import={"files-copy"}, helpers={"h1": {"files-copy"}})
+    _run(seeded["record"], tid, fake)
+    assert fake.removed_helpers == ["h1"] and fake.removed == ["files-copy"]
+    assert _task(tid).status == "warning"
+    assert "Could not remove" not in _task(tid).message
+
+
+def test_worker_lists_new_volumes_it_could_not_remove(seeded):
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy", "files": "files-copy"})
+    fake = FakeDocker(fail_import={"files-copy"}, stuck={"files-copy"})
+    _run(seeded["record"], tid, fake)
+    task = _task(tid)
+    assert task.status == "warning"
+    assert "Could not remove the incomplete new volume(s) files-copy" in task.message
+    assert _logs(seeded["job_name"])[-1] == ("warning", task.message)
+
+    tid = _queue_task(seeded["record"], volume_map={"db": "db2-copy"})
+    fake = FakeDocker(stuck={"db2-copy"})
+
+    def boom(*a, **k):
+        raise RuntimeError("daemon went away")
+
+    fake.import_volume = boom
+    _run(seeded["record"], tid, fake)
+    task = _task(tid)
+    assert task.status == "error"
+    assert "Could not remove the incomplete new volume(s) db2-copy" in task.message
+
+
 def test_worker_original_target_records_and_stops_containers(seeded):
     tid = _queue_task(seeded["record"], target="original")
     fake = FakeDocker(existing={"db", "files"})
@@ -536,6 +608,7 @@ def test_worker_original_target_records_and_stops_containers(seeded):
     assert set(fake.imported) == {"db", "files"}
     task = _task(tid)
     assert task.status == "success" and json.loads(task.containers_stopped) == ["app"]
+    assert json.loads(task.volumes_touched) == ["db", "files"]
     levels = [lvl for lvl, _ in _logs(seeded["job_name"])]
     assert levels[0] == "info" and levels[-1] == "success"
 
@@ -606,59 +679,139 @@ def test_failed_restore_through_the_real_worker_process(seeded):
     assert _logs(seeded["job_name"])[-1][0] == "error"
 
 
-def test_killed_worker_marks_task_failed_and_restarts_containers(seeded):
+def _set_running(task_id, **fields):
     from app.database import SessionLocal
     from app.models import RestoreTask
+
+    db = SessionLocal()
+    t = db.get(RestoreTask, task_id)
+    t.status = "running"
+    for k, v in fields.items():
+        setattr(t, k, v)
+    db.commit()
+    db.close()
+
+
+def test_killed_restore_to_original_leaves_containers_stopped(seeded):
+    """A timed-out restore must not start the application on half-wiped volumes."""
     from app.services.backup_service import backup_service
 
     tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
-    db = SessionLocal()
-    t = db.get(RestoreTask, tid)
-    t.status, t.containers_stopped = "running", json.dumps(["app"])
-    db.commit()
-    db.close()
+    _set_running(tid, containers_stopped=json.dumps(["app"]), volumes_touched=json.dumps(["db", "files"]))
+    # An orphaned helper still clearing "db", and an unrelated one.
+    fake = FakeDocker(existing={"db", "files"}, helpers={"h-db": {"db"}, "h-other": {"elsewhere"}})
+    with patch("app.services.docker_service.docker_service", fake), \
+         patch("app.services.notification_service.notification_service.notify_event") as notify:
+        backup_service._fail_unfinished_restore(tid, "Job timed out after 5s")
 
+    assert fake.started == []
+    assert fake.removed_helpers == ["h-db"] and "h-other" in fake.helpers
+    task = _task(tid)
+    assert task.status == "error" and task.stage is None
+    assert "timed out" in task.message
+    assert "Containers left stopped: app" in task.message
+    assert "db, files may be incomplete" in task.message
+    level, msg = _logs(seeded["job_name"])[-1]
+    assert level == "error" and msg == task.message
+    notify.assert_called_once_with("failure", seeded["job_name"], task.message)
+
+
+def test_killed_restore_before_any_write_says_so(seeded):
+    from app.services.backup_service import backup_service
+
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    _set_running(tid, containers_stopped=json.dumps(["app"]))
     fake = FakeDocker()
-    fake.list_containers = lambda *a, **k: [{"id": "c1", "name": "app"}]
-    started = []
-    fake.start_containers = lambda ids: started.extend(ids) or ids
     with patch("app.services.docker_service.docker_service", fake), \
          patch("app.services.notification_service.notification_service.notify_event"):
-        backup_service._mark_restore_incomplete(tid, "Job timed out after 5s")
-    assert started == ["c1"]
-    task = _task(tid)
-    assert task.status == "error" and "timed out" in task.message
-    assert _logs(seeded["job_name"])[-1][0] == "error"
+        backup_service._fail_unfinished_restore(tid, "Job timed out after 5s")
+    assert fake.started == []
+    assert "No volume had been written to yet" in _task(tid).message
 
 
-def test_startup_marks_interrupted_restores_failed(seeded):
-    from app.database import SessionLocal
+def test_killed_restore_to_new_removes_only_its_own_volumes(seeded):
+    from app.services.backup_service import backup_service
+
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy", "files": "files-copy"},
+                      job_name=seeded["job_name"])
+    _set_running(tid)
+    fake = FakeDocker(
+        existing={
+            "db-copy": {"dvbm.restore-task": str(tid)},
+            # Same name as a target, but another task's (or a user's) volume.
+            "files-copy": {"dvbm.restore-task": "999999"},
+        },
+        helpers={"h": {"db-copy"}},
+    )
+    with patch("app.services.docker_service.docker_service", fake), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._fail_unfinished_restore(tid, "Job timed out after 5s")
+    assert fake.removed == ["db-copy"] and fake.removed_helpers == ["h"]
+    assert "files-copy" in fake.existing
+    assert "Removed the incomplete new volume(s) db-copy" in _task(tid).message
+
+
+def test_killed_restore_to_new_lists_volumes_it_could_not_remove(seeded):
+    from app.services.backup_service import backup_service
+
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy"}, job_name=seeded["job_name"])
+    _set_running(tid)
+    fake = FakeDocker(existing={"db-copy": {"dvbm.restore-task": str(tid)}}, stuck={"db-copy"})
+    with patch("app.services.docker_service.docker_service", fake), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._fail_unfinished_restore(tid, "Job timed out after 5s")
+    assert "Could not remove the incomplete new volume(s) db-copy" in _task(tid).message
+
+
+def test_startup_marks_interrupted_restores_failed_without_restarting(seeded):
     from app.main import _recover_interrupted_restores
-    from app.models import RestoreTask
 
     queued = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
-    running = _queue_task(seeded["record"], target="new", volume_map={"db": "db-copy"},
-                          job_name=seeded["job_name"])
-    db = SessionLocal()
-    db.get(RestoreTask, running).status = "running"
-    db.commit()
-    db.close()
+    original = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    _set_running(original, containers_stopped=json.dumps(["app"]), volumes_touched=json.dumps(["db"]))
+    new = _queue_task(seeded["record"], target="new", volume_map={"db": "db-copy"},
+                      job_name=seeded["job_name"])
+    _set_running(new)
 
-    removed = []
-
-    class Fake(FakeDocker):
-        def remove_volume_if_labelled(self, name, key, value):
-            if key == "dvbm.restore-task" and value == str(running):
-                removed.append(name)
-                return True
-            return False
-
-    with patch("app.services.docker_service.docker_service", Fake()):
+    fake = FakeDocker(existing={"db": {}, "db-copy": {"dvbm.restore-task": str(new)}},
+                      helpers={"h": {"db"}})
+    with patch("app.services.docker_service.docker_service", fake), \
+         patch("app.services.notification_service.notification_service.notify_event"):
         _recover_interrupted_restores()
-    assert _task(queued).status == "error"
-    assert _task(running).status == "error"
-    assert removed == ["db-copy"]
-    assert "removed incomplete new volume(s): db-copy" in _task(running).message
+    assert fake.started == []
+    assert fake.removed_helpers == ["h"]
+    assert fake.removed == ["db-copy"]
+    assert "before it started" in _task(queued).message
+    assert "Containers left stopped: app" in _task(original).message
+    assert "Removed the incomplete new volume(s) db-copy" in _task(new).message
+    assert all(_task(t).status == "error" for t in (queued, original, new))
+
+
+def test_do_restore_exception_marks_error_and_frees_the_slot(seeded):
+    from app.services.backup_service import backup_service
+
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker()
+    with patch.object(backup_service, "_run_with_timeout", side_effect=RuntimeError("boom")), \
+         patch("app.services.docker_service.docker_service", fake), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._do_restore(seeded["record"], tid)
+    task = _task(tid)
+    assert task.status == "error" and "boom" in task.message
+    assert backup_service._semaphore.acquire(blocking=False)
+    backup_service._semaphore.release()
+
+
+def test_do_restore_never_leaves_a_task_running(seeded):
+    """Even if the worker path returns without recording anything."""
+    from app.services.backup_service import backup_service
+
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    with patch.object(backup_service, "_run_with_timeout", return_value=None), \
+         patch("app.services.docker_service.docker_service", FakeDocker()), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        backup_service._do_restore(seeded["record"], tid)
+    assert _task(tid).status == "error"
 
 
 # ----------------------------------------------------------------------
@@ -848,3 +1001,325 @@ def test_deleting_a_backup_keeps_its_finished_restores_as_history(app_client, au
     db.query(RestoreTask).filter(RestoreTask.id == tid).delete()
     db.commit()
     db.close()
+
+
+# ----------------------------------------------------------------------
+# Round 2: request shape, duplicates, delete/restore exclusion, retention
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"volume_map": {"db": "db-copy"}},
+        {"target": "original", "volume_map": {"db": "db-copy"}},
+        {"target": "original", "volume_map": {}},
+    ],
+)
+def test_volume_map_with_original_target_is_refused(app_client, auth_headers, seeded, payload):
+    with patch("app.routers.backups.backup_service.restore_backup") as run:
+        res = app_client.post(f"/api/backups/{seeded['record']}/restore", json=payload, headers=auth_headers)
+    assert res.status_code == 422, res.text
+    run.assert_not_called()
+
+
+def test_sources_that_only_differ_by_whitespace_are_duplicates():
+    from app.services.restore_targets import RestoreTargetError, validate_volume_map
+
+    with pytest.raises(RestoreTargetError) as err:
+        validate_volume_map({" db": "a-copy", "db": "b-copy"}, ["db"], lambda n: False)
+    assert err.value.status == 422 and "more than once" in str(err.value)
+    with pytest.raises(RestoreTargetError) as err:
+        validate_volume_map({"db": "copy ", "files": " copy"}, ["db", "files"], lambda n: False)
+    assert err.value.status == 422
+
+
+def test_restore_is_refused_while_the_backup_is_being_deleted(app_client, auth_headers, seeded):
+    from app.database import SessionLocal
+    from app.services.backup_claims import claim_for_delete, queue_restore_task, release_claim
+
+    db = SessionLocal()
+    try:
+        assert claim_for_delete(db, seeded["record"])
+        assert queue_restore_task(db, backup_id=seeded["record"], job_name="x",
+                                  target="original", volume_map=None) is None
+        with patch("app.routers.backups.backup_service.restore_backup") as run:
+            res = app_client.post(f"/api/backups/{seeded['record']}/restore", headers=auth_headers)
+        assert res.status_code == 409 and "being deleted" in res.text
+        run.assert_not_called()
+        assert not claim_for_delete(db, seeded["record"])  # one claim at a time
+    finally:
+        release_claim(db, seeded["record"])
+        db.close()
+
+
+def test_delete_is_refused_while_a_restore_is_queued(app_client, auth_headers, seeded):
+    from app.database import SessionLocal
+    from app.services.backup_claims import claim_for_delete
+
+    _queue_task(seeded["record"], target="original")
+    db = SessionLocal()
+    try:
+        assert not claim_for_delete(db, seeded["record"])
+    finally:
+        db.close()
+    res = app_client.delete(f"/api/backups/{seeded['record']}", headers=auth_headers)
+    assert res.status_code == 409 and "restore" in res.text
+    assert seeded["archive"].exists()
+
+
+def test_failed_remote_delete_releases_the_claim(app_client, auth_headers, seeded):
+    from app.database import SessionLocal
+    from app.services.backup_claims import is_claimed
+
+    with patch("app.routers.backups.storage_service.delete_remote", side_effect=OSError("nope")):
+        res = app_client.delete(f"/api/backups/{seeded['record']}", headers=auth_headers)
+    assert res.status_code == 500
+    db = SessionLocal()
+    try:
+        assert not is_claimed(db, seeded["record"])
+    finally:
+        db.close()
+
+
+def test_delete_and_restore_never_both_win(seeded):
+    """Race the two single-statement guards from separate threads and sessions."""
+    from sqlalchemy.exc import OperationalError
+
+    from app.database import SessionLocal
+    from app.models import RestoreTask
+    from app.services.backup_claims import claim_for_delete, queue_restore_task, release_claim
+
+    for _ in range(25):
+        results = {}
+        start = threading.Barrier(2)
+
+        def claim():
+            db = SessionLocal()
+            try:
+                start.wait()
+                results["claim"] = claim_for_delete(db, seeded["record"])
+            except OperationalError:
+                results["claim"] = False
+            finally:
+                db.close()
+
+        def queue():
+            db = SessionLocal()
+            try:
+                start.wait()
+                results["task"] = queue_restore_task(
+                    db, backup_id=seeded["record"], job_name="race", target="original", volume_map=None
+                )
+            except OperationalError:
+                results["task"] = None
+            finally:
+                db.close()
+
+        threads = [threading.Thread(target=claim), threading.Thread(target=queue)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not (results["claim"] and results["task"] is not None), results
+
+        db = SessionLocal()
+        try:
+            release_claim(db, seeded["record"])
+            db.query(RestoreTask).filter(RestoreTask.backup_id == seeded["record"]).delete()
+            db.commit()
+        finally:
+            db.close()
+
+
+def test_retention_keeps_records_with_an_active_restore(seeded):
+    from datetime import timedelta
+
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord, RetentionPolicy
+    from app.services.rotation_service import rotation_service
+
+    db = SessionLocal()
+    policy = RetentionPolicy(name=f"rt-pol-{seeded['record']}", retention_days=3650,
+                             min_backups=1, max_backups=1)
+    db.add(policy)
+    db.commit()
+    job = db.get(BackupJob, seeded["job"])
+    job.retention_id = policy.id
+    old_ids = []
+    for days in (10, 20):
+        rec = BackupRecord(
+            job_id=job.id, job_name=job.name, storage_id=seeded["storage"], status="success",
+            storage_path=f"/nowhere/{job.name}_{days}.tar.gz",
+            started_at=datetime.now(timezone.utc) - timedelta(days=days),
+            containers_stopped="[]", volumes_backed_up="[]",
+        )
+        db.add(rec)
+        db.commit()
+        old_ids.append(rec.id)
+    policy_id = policy.id
+    db.close()
+
+    busy, free = old_ids
+    _queue_task(busy, target="original")
+    try:
+        with patch("app.services.storage_service.storage_service.delete_remote") as delete_remote:
+            removed = rotation_service.apply_policy(policy_id)
+        assert removed == 1
+        assert [c.args[2] for c in delete_remote.call_args_list] == [f"/nowhere/{seeded['job_name']}_20.tar.gz"]
+        db = SessionLocal()
+        assert db.get(BackupRecord, busy) is not None
+        assert db.get(BackupRecord, free) is None
+        assert db.get(BackupRecord, seeded["record"]) is not None
+        db.close()
+    finally:
+        from app.models import RestoreTask
+
+        db = SessionLocal()
+        db.query(RestoreTask).filter(RestoreTask.backup_id == busy).delete()
+        db.query(BackupRecord).filter(BackupRecord.id.in_(old_ids)).delete()
+        db.get(BackupJob, seeded["job"]).retention_id = None
+        db.commit()
+        db.query(RetentionPolicy).filter(RetentionPolicy.id == policy_id).delete()
+        db.commit()
+        db.close()
+
+
+# ----------------------------------------------------------------------
+# Round 2: tickets are not burned by failed requests
+# ----------------------------------------------------------------------
+
+def test_ticket_survives_a_404(app_client, auth_headers, seeded):
+    url = app_client.post(
+        f"/api/backups/{seeded['record']}/download-ticket", headers=auth_headers
+    ).json()["url"]
+    moved = seeded["archive"].with_suffix(".moved")
+    seeded["archive"].rename(moved)
+    assert app_client.get(url).status_code == 404
+    moved.rename(seeded["archive"])
+    res = app_client.get(url)
+    assert res.status_code == 200 and res.content == seeded["bytes"]
+    assert app_client.get(url).status_code == 401
+
+
+def test_ticket_survives_a_refused_record(app_client, auth_headers, seeded):
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    url = app_client.post(
+        f"/api/backups/{seeded['record']}/download-ticket", headers=auth_headers
+    ).json()["url"]
+    db = SessionLocal()
+    db.get(BackupRecord, seeded["record"]).status = "error"
+    db.commit()
+    assert app_client.get(url).status_code == 400
+    db.get(BackupRecord, seeded["record"]).status = "success"
+    db.commit()
+    db.close()
+    assert app_client.get(url).status_code == 200
+
+
+# ----------------------------------------------------------------------
+# Round 2: download cleanup on disconnect
+# ----------------------------------------------------------------------
+
+def _endless_stream():
+    import contextlib
+
+    from app.services.storage_service import ArchiveStream
+
+    closed = threading.Event()
+    stack = contextlib.ExitStack()
+    stack.callback(closed.set)
+    stream = ArchiveStream(lambda n: b"x" * n, 512 * 1024 * 1024, stack)
+    return stream, closed
+
+
+@pytest.mark.parametrize("how", ["disconnect-message", "send-fails"])
+def test_download_disconnect_closes_the_stream_and_logs(seeded, auth_headers, monkeypatch, how):
+    import anyio
+    from starlette.requests import ClientDisconnect
+
+    from app.main import app
+    from app.services.storage_service import storage_service
+
+    stream, closed = _endless_stream()
+    monkeypatch.setattr(storage_service, "open_stream", lambda *a, **k: stream)
+
+    async def run():
+        first_body = anyio.Event()
+        calls = {"receive": 0, "bodies": 0}
+
+        async def receive():
+            calls["receive"] += 1
+            if calls["receive"] == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await first_body.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                calls["bodies"] += 1
+                first_body.set()
+                if how == "send-fails" and calls["bodies"] > 1:
+                    raise OSError("client went away")
+
+        path = f"/api/backups/{seeded['record']}/download"
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3" if how == "disconnect-message" else "2.4"},
+            "http_version": "1.1", "method": "GET", "scheme": "http",
+            "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+            "headers": [(b"host", b"testserver"), (b"authorization", auth_headers["Authorization"].encode())],
+            "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+        }
+        with anyio.fail_after(30):
+            try:
+                await app(scope, receive, send)
+            except (OSError, ClientDisconnect):
+                pass  # the server's concern; what matters is the cleanup below
+
+    anyio.run(run)
+    assert closed.is_set(), "the archive stream was not closed"
+    assert not stream.completed
+    level, msg = _logs(seeded["job_name"])[-1]
+    assert level == "warning" and "did not complete" in msg
+
+
+def test_rclone_stream_close_kills_rclone(tmp_path, monkeypatch):
+    from app.config import settings
+    from app.services.storage_service import ArchiveStream, storage_service
+
+    pidfile = tmp_path / "pid"
+    fake = tmp_path / "rclone"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = lsjson ]; then echo \'[{"Size": 999999999999}]\'; exit 0; fi\n'
+        f'echo $$ > "{pidfile}"; exec yes\n'
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(settings, "RCLONE_BINARY", str(fake))
+    monkeypatch.setattr(ArchiveStream, "CHUNK_SIZE", 4096)
+
+    stream = storage_service.open_stream("rclone", {}, "remote:x.tar.gz")
+    it = iter(stream)
+    assert next(it)
+    pid = int(pidfile.read_text())
+    stream.close()
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_s3_stream_close_midway_closes_the_body(monkeypatch):
+    from app.services.storage_service import ArchiveStream, StorageService, storage_service
+
+    body = io.BytesIO(b"y" * 10000)
+
+    class Client:
+        def get_object(self, Bucket, Key):
+            return {"Body": body, "ContentLength": 10000}
+
+    monkeypatch.setattr(StorageService, "_s3_client", staticmethod(lambda config: Client()))
+    monkeypatch.setattr(ArchiveStream, "CHUNK_SIZE", 100)
+    stream = storage_service.open_stream("s3", {"bucket": "b"}, "s3://b/x.tar.gz")
+    assert next(iter(stream))
+    stream.close()
+    assert body.closed

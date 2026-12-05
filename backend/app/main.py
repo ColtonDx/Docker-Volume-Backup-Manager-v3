@@ -189,50 +189,42 @@ def _recover_interrupted_jobs() -> None:
 def _recover_interrupted_restores() -> None:
     """Fail restore tasks left queued or running by the last process.
 
-    Their worker died with that process. Containers a restore to the original
-    volumes had stopped are started again, as for interrupted backups.
+    Their worker died with that process. They are handled like a killed
+    restore: containers a restore to the original volumes stopped are left
+    stopped (the volumes may be half-written), orphaned helpers are removed,
+    and incomplete new volumes are removed by their task label. Stale delete
+    claims are cleared, since no deletion survives a restart.
     """
     import logging
     _log = logging.getLogger(__name__)
     try:
-        from datetime import datetime, timezone
-
         from app.database import SessionLocal
-        from app.models import LogEntry, RestoreTask
-        from app.services.backup_service import backup_service, remove_incomplete_new_volumes
+        from app.models import RestoreTask
+        from app.services.backup_claims import clear_all_claims
+        from app.services.backup_service import backup_service
 
         db = SessionLocal()
         try:
-            stale = (
-                db.query(RestoreTask)
+            stale = [
+                (t.id, t.status)
+                for t in db.query(RestoreTask)
                 .filter(RestoreTask.status.in_(("queued", "running")))
                 .all()
-            )
-            for task in stale:
-                was_running = task.status == "running"
-                task.status = "error"
-                task.stage = None
-                task.message = "Interrupted by application restart"
-                task.completed_at = datetime.now(timezone.utc)
-                job_name = task.job_name or f"restore-{task.id}"
-                if was_running:
-                    backup_service._restart_recorded_containers(task, job_name)
-                    removed = remove_incomplete_new_volumes(task)
-                    if removed:
-                        task.message += f"; removed incomplete new volume(s): {', '.join(removed)}"
-                db.add(LogEntry(
-                    level="warning",
-                    job_name=job_name,
-                    message=(
-                        f"Restore from backup #{task.backup_id} was interrupted by an "
-                        "application restart"
-                    ),
-                ))
-            if stale:
-                db.commit()
-                _log.warning("Marked %d interrupted restore(s) as failed on startup", len(stale))
+            ]
+            clear_all_claims(db)
         finally:
             db.close()
+        for task_id, status in stale:
+            reason = (
+                "interrupted by an application restart"
+                if status == "running"
+                else "interrupted by an application restart before it started"
+            )
+            backup_service._fail_unfinished_restore(
+                task_id, reason, worker_cleaned_up=(status == "queued")
+            )
+        if stale:
+            _log.warning("Marked %d interrupted restore(s) as failed on startup", len(stale))
     except Exception as exc:
         _log.warning("Interrupted-restore recovery failed: %s", exc)
 

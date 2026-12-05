@@ -534,26 +534,42 @@ class StorageService:
                 ftp.delete(remote_path)
         return True
 
+    # Idle limit for a streamed download's sockets, so a stalled server cannot
+    # hold a request (and its worker thread) forever.
+    STREAM_SOCKET_TIMEOUT = 120
+
     @staticmethod
     def _ftp_stream(config: dict, remote_path: str) -> ArchiveStream:
+        import ssl
+
+        timeout = StorageService.STREAM_SOCKET_TIMEOUT
         stack = contextlib.ExitStack()
         try:
             if config.get("use_sftp", False):
                 sftp = stack.enter_context(StorageService._sftp_connect(config))
+                sftp.get_channel().settimeout(timeout)
                 size = int(sftp.stat(remote_path).st_size)
                 fh = stack.enter_context(sftp.open(remote_path, "rb"))
                 return ArchiveStream(fh.read, size, stack)
 
             ftp = stack.enter_context(StorageService._ftp_connect(config))
+            if ftp.sock is not None:
+                ftp.sock.settimeout(timeout)
+            ftp.timeout = timeout  # also used for the data connection
             ftp.voidcmd("TYPE I")
             try:
                 size = ftp.size(remote_path)
             except Exception:
                 size = None
             conn = ftp.transfercmd(f"RETR {remote_path}")
+            conn.settimeout(timeout)
             stack.callback(conn.close)
 
             def _finish() -> None:
+                # As ftplib.retrbinary does: shut TLS down cleanly before
+                # closing, or an FTPS server reports the transfer as failed.
+                if isinstance(conn, ssl.SSLSocket):
+                    conn.unwrap()
                 conn.close()
                 ftp.voidresp()
 

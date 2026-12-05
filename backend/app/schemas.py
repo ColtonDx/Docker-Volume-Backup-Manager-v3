@@ -319,6 +319,17 @@ class RestoreRequest(BaseModel):
     # {volume in the archive: new volume name}; required for target "new".
     volume_map: dict[str, str] | None = None
 
+    @model_validator(mode="after")
+    def _no_map_for_original(self) -> "RestoreRequest":
+        # A map sent with target "original" (or no target) is almost certainly
+        # a client that meant "new": refuse rather than overwrite the originals.
+        if self.target == "original" and self.volume_map is not None:
+            raise ValueError(
+                'volume_map is only allowed with target "new"; '
+                'a restore to the original volumes takes no mapping'
+            )
+        return self
+
 
 class RestoreTaskOut(BaseModel):
     id: int

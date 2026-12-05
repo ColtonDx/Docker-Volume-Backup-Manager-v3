@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from unittest.mock import patch
 
 import pytest
 
+from .harness import WORKLOAD_IMAGE
 from .test_backup_restore import BACKENDS, LABEL_KEY, run_backup
 
 
@@ -273,3 +275,96 @@ def test_download_is_byte_identical_to_the_stored_archive(
     assert res.headers["content-type"] == "application/gzip"
     assert res.headers["content-disposition"].endswith('.tar.gz"')
     assert _logs(job_name)[-1][0] == "success"
+
+
+# ----------------------------------------------------------------------
+# Killed restores, helper orphans and volume labels (real Docker)
+# ----------------------------------------------------------------------
+
+def _orphan_helper(env, volume):
+    """A running container that looks like a DVBM helper left by a killed worker."""
+    from app.services.docker_service import DockerService
+
+    container = env.client.containers.create(
+        WORKLOAD_IMAGE,
+        command=["sh", "-c", 'trap "exit 0" TERM; while :; do sleep 1; done'],
+        name=env.name(f"orphan-{uuid.uuid4().hex[:4]}"),
+        labels=DockerService.HELPER_LABELS,
+        volumes={volume: {"bind": "/volume_data", "mode": "rw"}},
+    )
+    env._containers.append(container)
+    container.start()
+    return container
+
+
+def _gone(client, container_id):
+    import docker
+
+    try:
+        client.containers.get(container_id)
+        return False
+    except docker.errors.NotFound:
+        return True
+
+
+def test_killed_restore_to_original_leaves_app_stopped_and_removes_orphan_helper(env, db):
+    from app.models import RestoreTask
+    from app.services.backup_service import backup_service
+
+    vol = env.create_volume("killed-orig", {"half.txt": "partly restored\n"})
+    app_container = env.create_workload(
+        "killed-app", volumes={vol: "/d"}, labels={LABEL_KEY: f"killed-{env.run_id}"}, running=False
+    )
+    helper = _orphan_helper(env, vol)
+
+    task = RestoreTask(
+        backup_id=None, job_name=f"killed-{env.run_id}", target="original", status="running",
+        containers_stopped=json.dumps([app_container.name]), volumes_touched=json.dumps([vol]),
+    )
+    db.add(task)
+    db.commit()
+
+    backup_service._fail_unfinished_restore(task.id, "Job timed out after 1s")
+
+    assert _gone(env.client, helper.id), "orphaned helper was left running"
+    assert env.container_status(app_container) != "running", "container was restarted"
+    env.client.volumes.get(vol)  # the volume itself is left for the user
+    final = _task(task.id)
+    assert final.status == "error"
+    assert app_container.name in final.message and vol in final.message
+    assert _logs(f"killed-{env.run_id}")[-1][0] == "error"
+    db.delete(db.get(RestoreTask, task.id))
+    db.commit()
+
+
+def test_new_volume_cleanup_removes_helper_then_only_its_own_volume(env):
+    from app.services.backup_service import RESTORE_TASK_LABEL, remove_new_volumes
+    from app.services.docker_service import docker_service
+
+    ours = _new_volume_name(env, "ours")
+    labels = docker_service.create_volume(ours, labels={RESTORE_TASK_LABEL: "4242"})
+    assert labels[RESTORE_TASK_LABEL] == "4242"
+    helper = _orphan_helper(env, ours)
+
+    foreign = _new_volume_name(env, "foreign")
+    env.client.volumes.create(name=foreign, labels={RESTORE_TASK_LABEL: "1"})
+    unlabelled = env.create_volume("unlabelled")
+
+    removed, leftovers = remove_new_volumes([ours, foreign, unlabelled], 4242)
+    assert removed == [ours] and leftovers == []
+    assert _gone(env.client, helper.id)
+    assert not docker_service.volume_exists(ours)
+    assert docker_service.volume_exists(foreign)
+    assert docker_service.volume_exists(unlabelled)
+
+
+def test_create_volume_reports_labels_of_an_existing_volume_created_in_between(env):
+    """The TOCTOU window: Docker returns the existing volume, with its own labels."""
+    from app.services.backup_service import RESTORE_TASK_LABEL
+    from app.services.docker_service import docker_service
+
+    name = _new_volume_name(env, "toctou")
+    env.client.volumes.create(name=name, labels={RESTORE_TASK_LABEL: "1"})
+    with patch.object(docker_service, "volume_exists", return_value=False):
+        labels = docker_service.create_volume(name, labels={RESTORE_TASK_LABEL: "2"})
+    assert labels[RESTORE_TASK_LABEL] == "1"

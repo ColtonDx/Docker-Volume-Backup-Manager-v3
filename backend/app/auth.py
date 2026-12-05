@@ -157,6 +157,10 @@ def get_current_user(
 # token. An authenticated client asks for a ticket first; the ticket is a JWT
 # scoped to one backup, valid for DOWNLOAD_TICKET_SECONDS, usable once, and
 # revoked with every other token on logout (it carries the token version).
+# Used tickets are remembered in memory, per process, like the token version
+# cache: correct for the default single-worker deployment. With several
+# uvicorn workers a ticket could be redeemed once per worker within its
+# 60 seconds.
 
 DOWNLOAD_TICKET_SECONDS = 60
 _DOWNLOAD_SCOPE = "backup-download"
@@ -180,6 +184,10 @@ class _UsedTickets:
             self._used[jti] = exp
             return True
 
+    def is_used(self, jti: str) -> bool:
+        with self._lock:
+            return jti in self._used
+
 
 _used_tickets = _UsedTickets()
 
@@ -199,17 +207,31 @@ def create_download_ticket(backup_id: int) -> str:
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
-def redeem_download_ticket(ticket: str, backup_id: int) -> bool:
-    """True if *ticket* is a valid, unused ticket for *backup_id* (and uses it up)."""
+def peek_download_ticket(ticket: str, backup_id: int) -> tuple[str, float] | None:
+    """Check a ticket without using it up. Returns its (jti, exp) claim, or None.
+
+    The caller validates the request (record, storage, archive) and then calls
+    redeem_download_ticket_claim, so a request that fails those checks does
+    not burn the ticket.
+    """
     try:
         payload = jwt.decode(ticket, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
     except jwt.PyJWTError:
-        return False
+        return None
     if payload.get("scope") != _DOWNLOAD_SCOPE or payload.get("bid") != int(backup_id):
-        return False
+        return None
     if payload.get("tv") != token_version_store.get():
-        return False
+        return None
     jti = payload.get("jti")
     if not isinstance(jti, str) or not jti:
-        return False
-    return _used_tickets.redeem(jti, float(payload.get("exp", 0)))
+        return None
+    claim = (jti, float(payload.get("exp", 0)))
+    if _used_tickets.is_used(jti):
+        return None
+    return claim
+
+
+def redeem_download_ticket_claim(claim: tuple[str, float]) -> bool:
+    """Use up a ticket checked by peek_download_ticket. False if already used."""
+    jti, exp = claim
+    return _used_tickets.redeem(jti, exp)

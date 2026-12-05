@@ -76,6 +76,8 @@ def validate_volume_map(
         problem = volume_name_problem(source)
         if problem:
             raise RestoreTargetError(f"Source volume: {problem}")
+        if source in cleaned:
+            raise RestoreTargetError(f"Volume '{source}' is listed more than once")
         if recorded and source not in recorded:
             raise RestoreTargetError(
                 f"Volume '{source}' is not in this backup "

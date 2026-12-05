@@ -127,24 +127,44 @@ def _run_restore_entry(backup_id: int, task_id: int | None = None) -> None:
 RESTORE_TASK_LABEL = "dvbm.restore-task"
 
 
-def remove_incomplete_new_volumes(task) -> list[str]:
-    """Remove the new volumes an unfinished restore task created. Returns their names."""
+def remove_new_volumes(volume_names, task_id: int) -> tuple[list[str], list[str]]:
+    """Remove new volumes created by restore task *task_id*.
+
+    A volume is only removed if it carries this task's RESTORE_TASK_LABEL, so
+    an unlabelled volume, or one from another task, is never touched. DVBM
+    helper containers mounting it are removed first (a killed or timed-out
+    import can leave one holding the volume). Returns (removed, leftovers):
+    leftovers are volumes that could not be removed and must be named to the
+    user.
+    """
     from app.services.docker_service import docker_service
 
-    if task is None or task.target != "new":
-        return []
-    try:
-        volume_map = json.loads(task.volume_map or "{}")
-    except (json.JSONDecodeError, TypeError):
-        return []
-    removed = []
-    for dest in volume_map.values():
+    removed: list[str] = []
+    leftovers: list[str] = []
+    for dest in volume_names:
         try:
-            if docker_service.remove_volume_if_labelled(dest, RESTORE_TASK_LABEL, str(task.id)):
+            docker_service.remove_helpers_using([dest])
+            if docker_service.remove_volume_if_labelled(dest, RESTORE_TASK_LABEL, str(task_id)):
                 removed.append(dest)
         except Exception as exc:
             logger.warning("Could not remove incomplete volume %s: %s", dest, exc)
-    return removed
+            leftovers.append(dest)
+    return removed, leftovers
+
+
+def _json_list(value) -> list[str]:
+    try:
+        data = json.loads(value or "[]")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return [str(v) for v in data] if isinstance(data, list) else []
+
+
+def _leftover_note(leftovers: list[str]) -> str:
+    return (
+        f" Could not remove the incomplete new volume(s) {', '.join(leftovers)}; "
+        "remove them by hand."
+    )
 
 
 def describe_volume_map(volume_map: dict[str, str]) -> str:
@@ -198,7 +218,13 @@ class BackupService:
         thread = threading.Thread(
             target=self._do_restore, args=(backup_id, task_id), daemon=True
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            self._fail_unfinished_restore(
+                task_id, f"Could not start the restore: {exc}", worker_cleaned_up=True
+            )
+            raise
 
     # ------------------------------------------------------------------
     # Backup execution
@@ -217,8 +243,16 @@ class BackupService:
 
     def _do_restore(self, backup_id: int, task_id: int | None = None) -> None:
         with self._semaphore:
-            self._mark_task_running(task_id)
-            self._run_with_timeout(backup_id, kind="restore", task_id=task_id)
+            try:
+                self._mark_task_running(task_id)
+                self._run_with_timeout(backup_id, kind="restore", task_id=task_id)
+            except Exception as exc:
+                logger.exception("Restore of backup %d could not be run", backup_id)
+                self._fail_unfinished_restore(task_id, f"Restore could not be run: {exc}")
+            finally:
+                # Whatever happened above, the task must not stay queued or
+                # running (a no-op when it already has a result).
+                self._fail_unfinished_restore(task_id, "Restore ended without recording a result")
 
     @staticmethod
     def _mark_task_running(task_id: int | None) -> None:
@@ -298,8 +332,8 @@ class BackupService:
                     record_id, f"Could not start worker process: {exc}", restart_containers=False
                 )
             else:
-                self._mark_restore_incomplete(
-                    task_id, f"Could not start worker process: {exc}", restart_containers=False
+                self._fail_unfinished_restore(
+                    task_id, f"Could not start worker process: {exc}", worker_cleaned_up=True
                 )
             return
         worker.join(timeout)
@@ -320,7 +354,7 @@ class BackupService:
             if kind == "backup":
                 self._mark_backup_incomplete(record_id, f"Job timed out after {timeout}s")
             else:
-                self._mark_restore_incomplete(task_id, f"Job timed out after {timeout}s")
+                self._fail_unfinished_restore(task_id, f"Job timed out after {timeout}s")
         elif worker.exitcode not in (0, None):
             # Worker died abnormally (crash/OOM/kill) without recording a result.
             logger.error(
@@ -332,7 +366,7 @@ class BackupService:
                     record_id, f"Worker process exited abnormally (code {worker.exitcode})"
                 )
             else:
-                self._mark_restore_incomplete(
+                self._fail_unfinished_restore(
                     task_id, f"Worker process exited abnormally (code {worker.exitcode})"
                 )
         elif kind == "backup":
@@ -343,8 +377,8 @@ class BackupService:
                 record_id, "Worker ended without recording a result", restart_containers=False
             )
         else:
-            self._mark_restore_incomplete(
-                task_id, "Worker ended without recording a result", restart_containers=False
+            self._fail_unfinished_restore(
+                task_id, "Worker ended without recording a result", worker_cleaned_up=True
             )
 
     @staticmethod
@@ -848,13 +882,22 @@ class BackupService:
                                 "touched and nothing was restored"
                             )
                     for dest in volume_map.values():
-                        docker_service.create_volume(
+                        labels = docker_service.create_volume(
                             dest,
                             labels={
                                 "dvbm.restored-from-backup": str(backup_id),
-                                RESTORE_TASK_LABEL: str(task_id) if task_id is not None else "",
+                                RESTORE_TASK_LABEL: str(task_id),
                             },
                         )
+                        # The existence check and the create are not atomic:
+                        # if a volume of this name appeared in between, Docker
+                        # hands back that one. Only a volume carrying this
+                        # task's label is ours to write to (or remove).
+                        if labels.get(RESTORE_TASK_LABEL) != str(task_id):
+                            raise RuntimeError(
+                                f"A volume named {dest} appeared while the restore was "
+                                "creating it; it was not touched"
+                            )
                         created_volumes.append(dest)
 
                 failed = self._import_archive(
@@ -865,22 +908,22 @@ class BackupService:
                     before_import=_prepare_new_volumes,
                 )
                 failed_dests = [volume_map[v] for v in failed]
-                # A new volume whose import failed is incomplete; it was created
-                # by this restore and nothing else uses it.
+                # A new volume whose import failed is incomplete. Removed only
+                # through its task label, after any helper still holding it.
+                _removed, leftovers = remove_new_volumes(failed_dests, task_id)
                 for dest in failed_dests:
-                    try:
-                        docker_service.remove_volume(dest)
-                        created_volumes.remove(dest)
-                    except Exception as rm_exc:
-                        logger.warning("Could not remove incomplete volume %s: %s", dest, rm_exc)
+                    created_volumes.remove(dest)
 
                 if failed:
                     msg = (
                         "Restore partially failed: could not import into new volume(s): "
                         + ", ".join(failed_dests)
-                        + " (removed). Restored: "
+                        + ". Restored: "
                         + (describe_volume_map({k: v for k, v in volume_map.items() if k not in failed}) or "none")
+                        + "."
                     )
+                    if leftovers:
+                        msg += _leftover_note(leftovers)
                     self._finish_task(db, task, "warning", msg)
                     self._log(db, "warning", job_name, msg)
                     notification_service.notify_event("failure", job_name, msg)
@@ -945,16 +988,16 @@ class BackupService:
             except Exception as rb_exc:
                 logger.warning("Rollback after restore failure failed: %s", rb_exc)
             # New volumes this failed restore created are incomplete or
-            # unverified; they are ours alone, so they go.
-            for dest in created_volumes:
-                try:
-                    docker_service.remove_volume(dest)
-                except Exception as rm_exc:
-                    logger.warning("Could not remove volume %s after failed restore: %s", dest, rm_exc)
+            # unverified. Removed only through this task's label.
+            leftovers: list[str] = []
+            if created_volumes:
+                _removed, leftovers = remove_new_volumes(created_volumes, task_id)
             if new_target and target_desc:
                 msg = f"Restore into new volume(s) {target_desc} failed: {exc}"
             else:
                 msg = f"Restore failed: {exc}"
+            if leftovers:
+                msg += "." + _leftover_note(leftovers)
             try:
                 self._finish_task(db, task, "error", msg)
             except Exception as task_exc:
@@ -970,6 +1013,13 @@ class BackupService:
         finally:
             # Containers must come back up even if the restore failed partway.
             if stopped:
+                # First any helper a timed-out import call left behind, so the
+                # application does not start while one still writes its volume.
+                try:
+                    touched = _json_list(task.volumes_touched) if task is not None else []
+                    docker_service.remove_helpers_using(touched)
+                except Exception as helper_exc:
+                    logger.error("Could not remove leftover helpers: %s", helper_exc)
                 try:
                     docker_service.start_containers(stopped)
                     logger.info("Restarted %d container(s) after restore", len(stopped))
@@ -1025,6 +1075,12 @@ class BackupService:
             if before_import is not None:
                 before_import(split)
 
+            # Recorded before the first volume is written, so a killed
+            # restore's cleanup knows which volumes may be half-written.
+            self._set_task(
+                db, task,
+                volumes_touched=json.dumps([dest_for(v) for v in split.volumes]),
+            )
             failed: list[str] = []
             total = len(split.volumes)
             for i, (vol_name, vol_tar) in enumerate(split.volumes.items(), 1):
@@ -1057,17 +1113,31 @@ class BackupService:
             completed_at=datetime.now(timezone.utc),
         )
 
-    def _mark_restore_incomplete(
-        self, task_id: int | None, message: str, restart_containers: bool = True
+    def _fail_unfinished_restore(
+        self, task_id: int | None, reason: str, worker_cleaned_up: bool = False
     ) -> None:
-        """Fail a restore task whose worker did not record a result.
+        """Fail a restore task that is still queued or running.
 
-        Mirrors _mark_backup_incomplete. restart_containers=False when the
-        worker exited on its own, since its finally block restarted what it
-        stopped.
+        Used when the worker was killed (timeout), died, never started, or the
+        application restarted under it. Its own cleanup did not run, so:
+
+        - Restore to the original volumes: the containers it stopped are
+          deliberately NOT restarted. The volumes may be half-wiped, and
+          starting an application on them can corrupt it further. Orphaned
+          DVBM helpers mounting those volumes are removed first (one may still
+          be clearing a volume), then the message names the containers left
+          stopped and the volumes that may be incomplete.
+        - Restore to new volumes: the new volumes this task created (by label)
+          are removed, after their orphaned helpers; any that cannot be are
+          named in the message.
+
+        *worker_cleaned_up* is True when nothing ran, or the worker exited on
+        its own (its finally block already did the cleanup); then only the
+        task is marked. A no-op if the task already has a result.
         """
         from app.database import SessionLocal
         from app.models import LogEntry, RestoreTask
+        from app.services.docker_service import docker_service
         from app.services.notification_service import notification_service
 
         if task_id is None:
@@ -1075,19 +1145,44 @@ class BackupService:
         db = SessionLocal()
         try:
             task = db.get(RestoreTask, task_id)
-            if task is not None and task.status in ("queued", "running"):
-                job_name = task.job_name or f"restore-{task_id}"
-                removed = remove_incomplete_new_volumes(task)
-                if removed:
-                    message += f"; removed incomplete new volume(s): {', '.join(removed)}"
-                self._finish_task(db, task, "error", f"Restore failed: {message}")
-                db.add(LogEntry(level="error", job_name=job_name, message=f"Restore failed: {message}"))
-                db.commit()
-                if restart_containers:
-                    self._restart_recorded_containers(task, job_name)
-                notification_service.notify_event("failure", job_name, f"Restore failed: {message}")
+            if task is None or task.status not in ("queued", "running"):
+                return
+            job_name = task.job_name or f"restore-{task_id}"
+            message = f"Restore failed: {reason}."
+            if not worker_cleaned_up:
+                touched = _json_list(task.volumes_touched)
+                if task.target == "new":
+                    try:
+                        vmap = json.loads(task.volume_map or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        vmap = {}
+                    removed, leftovers = remove_new_volumes(list(vmap.values()), task_id)
+                    if removed:
+                        message += f" Removed the incomplete new volume(s) {', '.join(removed)}."
+                    if leftovers:
+                        message += _leftover_note(leftovers)
+                else:
+                    docker_service.remove_helpers_using(touched)
+                    if touched:
+                        message += (
+                            f" Volume(s) {', '.join(touched)} may be incomplete."
+                        )
+                    else:
+                        message += " No volume had been written to yet."
+                    recorded = _json_list(task.containers_stopped)
+                    running = {c["name"] for c in docker_service.list_containers(all=False)}
+                    left_stopped = [n for n in recorded if n not in running]
+                    if left_stopped:
+                        message += (
+                            f" Containers left stopped: {', '.join(left_stopped)}. Restore "
+                            "again, or start them by hand once the data has been checked."
+                        )
+            self._finish_task(db, task, "error", message)
+            db.add(LogEntry(level="error", job_name=job_name, message=message))
+            db.commit()
+            notification_service.notify_event("failure", job_name, message)
         except Exception as exc:
-            logger.error("Failed to mark incomplete restore: %s", exc)
+            logger.error("Failed to mark unfinished restore %s: %s", task_id, exc)
         finally:
             db.close()
 

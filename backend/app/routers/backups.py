@@ -4,15 +4,29 @@ import re
 from datetime import datetime, timezone
 from typing import List
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
-from app.auth import create_download_ticket, get_current_user, redeem_download_ticket, security
+from app.auth import (
+    create_download_ticket,
+    get_current_user,
+    peek_download_ticket,
+    redeem_download_ticket_claim,
+    security,
+)
 from app.config import settings
 from app.database import SessionLocal, get_db
-from app.models import BackupJob, BackupRecord, LogEntry, RestoreTask
+from app.models import BackupJob, BackupRecord, LogEntry
+from app.services.backup_claims import (
+    claim_for_delete,
+    has_active_restore,
+    is_claimed,
+    queue_restore_task,
+    release_claim,
+)
 from app.schemas import BackupRecordOut, RestoreRequest
 from app.services.backup_service import (
     RESTORE_NO_LABEL_MESSAGE,
@@ -104,19 +118,21 @@ def restore_backup(
             # Docker unreachable: existence is unknown, so refuse.
             raise HTTPException(status_code=503, detail=str(exc))
 
-    task = RestoreTask(
+    # One conditional INSERT: it does nothing if the record has been deleted
+    # or a deletion of it has started since the checks above.
+    task_id = queue_restore_task(
+        db,
         backup_id=backup_id,
         job_name=record.display_job_name or None,
         target=body.target,
         volume_map=json.dumps(volume_map) if volume_map else None,
-        status="queued",
-        stage="Waiting for a free slot",
     )
-    db.add(task)
-    db.commit()
-    db.refresh(task)
+    if task_id is None:
+        if is_claimed(db, backup_id):
+            raise HTTPException(status_code=409, detail="This backup is being deleted")
+        raise HTTPException(status_code=404, detail="Backup record not found")
 
-    backup_service.restore_backup(backup_id, task.id)
+    backup_service.restore_backup(backup_id, task_id)
     if body.target == "new":
         message = (
             f"Restore initiated from backup #{backup_id} into new volume(s): "
@@ -126,7 +142,7 @@ def restore_backup(
         message = f"Restore initiated from backup #{backup_id}"
     return {
         "message": message,
-        "restore_id": task.id,
+        "restore_id": task_id,
         "target": body.target,
         "volume_map": volume_map,
     }
@@ -166,54 +182,83 @@ def create_backup_download_ticket(backup_id: int, db: Session = Depends(get_db))
     return {"url": f"/api/backups/{backup_id}/download?ticket={ticket}", "expires_in": 60}
 
 
-def _download_auth(
-    backup_id: int,
-    ticket: str | None = Query(None),
-    credentials: HTTPAuthorizationCredentials | None = Depends(security),
-) -> str:
-    """Same permission as restore: a valid session token, or a ticket for this backup."""
-    if credentials is not None:
-        return get_current_user(credentials)
-    if ticket and redeem_download_ticket(ticket, backup_id):
-        return "admin"
-    raise HTTPException(
-        status_code=401,
-        detail="Not authenticated",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-
-
 class _LoggedDownload:
-    """Wraps an ArchiveStream and logs how the download ended."""
+    """Reads an ArchiveStream and logs, exactly once, how the download ended."""
 
     def __init__(self, stream: ArchiveStream, job_name: str, backup_id: int, filename: str) -> None:
-        self._stream = stream
+        self.stream = stream
         self._job_name = job_name
         self._backup_id = backup_id
         self._filename = filename
+        self._error: Exception | None = None
+        self._finished = False
 
-    def __iter__(self):
-        error: Exception | None = None
+    def chunks(self):
         try:
-            yield from self._stream
+            yield from self.stream
         except Exception as exc:
-            error = exc
+            self._error = exc
             raise
         finally:
-            self._stream.close()
-            if self._stream.completed:
-                level, message = "success", (
-                    f"Download completed for backup #{self._backup_id} ({self._filename}, "
-                    f"{backup_service._format_size(self._stream.bytes_read)})"
-                )
-            elif error is not None:
-                level, message = "error", f"Download of backup #{self._backup_id} failed: {error}"
-            else:
-                level, message = "warning", (
-                    f"Download of backup #{self._backup_id} did not complete "
-                    "(connection closed early)"
-                )
-            _write_log(level, self._job_name, message)
+            self.finish()
+
+    def finish(self) -> None:
+        """Close the stream (killing rclone, closing S3/SFTP/FTP connections) and log.
+
+        Idempotent: called when the generator ends, and again by the response
+        whatever happened, including a client that disconnected mid-stream.
+        """
+        if self._finished:
+            return
+        self._finished = True
+        self.stream.close()
+        if self.stream.completed:
+            level, message = "success", (
+                f"Download completed for backup #{self._backup_id} ({self._filename}, "
+                f"{backup_service._format_size(self.stream.bytes_read)})"
+            )
+        elif self._error is not None:
+            level, message = "error", f"Download of backup #{self._backup_id} failed: {self._error}"
+        else:
+            level, message = "warning", (
+                f"Download of backup #{self._backup_id} did not complete "
+                "(connection closed early)"
+            )
+        _write_log(level, self._job_name, message)
+
+
+class _ArchiveResponse(StreamingResponse):
+    """Streams a _LoggedDownload and always finishes it.
+
+    Each chunk is read in a worker thread. However the response ends (done,
+    failed, or the client disconnected and the response was cancelled), the
+    download is finished in a shielded scope, so the underlying connection or
+    rclone process is released and the outcome logged.
+    """
+
+    def __init__(self, download: _LoggedDownload, **kwargs) -> None:
+        self._download = download
+        super().__init__(self._chunks(), **kwargs)
+
+    async def _chunks(self):
+        gen = self._download.chunks()
+        done = object()
+        while True:
+            chunk = await anyio.to_thread.run_sync(next, gen, done)
+            if chunk is done:
+                break
+            yield chunk
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                except Exception:
+                    pass
+                await anyio.to_thread.run_sync(self._download.finish)
 
 
 def _write_log(level: str, job_name: str, message: str) -> None:
@@ -231,16 +276,34 @@ def _write_log(level: str, job_name: str, message: str) -> None:
 @download_router.get("/{backup_id}/download")
 def download_backup(
     backup_id: int,
-    _user: str = Depends(_download_auth),
+    ticket: str | None = Query(None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
     db: Session = Depends(get_db),
 ):
     """Stream the backup archive exactly as stored (never loaded into memory).
+
+    Same permission as restore: a valid session token, or a one-time ticket
+    for this backup from /download-ticket. A ticket is only used up once the
+    record has been checked and the archive opened, so a 404 or 409 does not
+    burn it.
 
     Archives are gzip-compressed tars; DVBM does not encrypt them, so the
     bytes sent are the stored archive unchanged. Should archive encryption be
     added, this endpoint is meant to keep sending the stored (encrypted) bytes,
     never a decrypted copy.
     """
+    ticket_claim = None
+    if credentials is not None:
+        get_current_user(credentials)
+    elif ticket:
+        ticket_claim = peek_download_ticket(ticket, backup_id)
+        if ticket_claim is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired download link")
+    else:
+        raise HTTPException(
+            status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"}
+        )
+
     record = _downloadable_record(db, backup_id)
     job_name = record.display_job_name or "unknown"
     filename = _archive_filename(record)
@@ -259,6 +322,10 @@ def download_backup(
         _write_log("error", job_name, f"Download of backup #{backup_id} failed: {exc}")
         raise HTTPException(status_code=502, detail=f"Could not read the archive from storage: {exc}")
 
+    if ticket_claim is not None and not redeem_download_ticket_claim(ticket_claim):
+        stream.close()
+        raise HTTPException(status_code=401, detail="This download link has already been used")
+
     _write_log("info", job_name, f"Download started for backup #{backup_id} ({filename})")
     headers = {
         "Content-Disposition": f'attachment; filename="{filename}"',
@@ -267,7 +334,7 @@ def download_backup(
     }
     if stream.size is not None:
         headers["Content-Length"] = str(stream.size)
-    return StreamingResponse(
+    return _ArchiveResponse(
         _LoggedDownload(stream, job_name, backup_id, filename),
         media_type="application/gzip",
         headers=headers,
@@ -285,16 +352,18 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
     if not record:
         raise HTTPException(status_code=404, detail="Backup record not found")
 
-    active_restore = (
-        db.query(RestoreTask.id)
-        .filter(RestoreTask.backup_id == backup_id, RestoreTask.status.in_(("queued", "running")))
-        .first()
-    )
-    if active_restore is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="A restore from this backup is queued or running. Wait for it to finish before deleting it.",
-        )
+    # Claimed in one statement that fails while a restore of this backup is
+    # queued or running; restores cannot be queued while the claim exists.
+    if not claim_for_delete(db, backup_id):
+        if has_active_restore(db, backup_id):
+            raise HTTPException(
+                status_code=409,
+                detail="A restore from this backup is queued or running. Wait for it to finish before deleting it.",
+            )
+        if db.get(BackupRecord, backup_id) is None:
+            raise HTTPException(status_code=404, detail="Backup record not found")
+        raise HTTPException(status_code=409, detail="This backup is already being deleted")
+    record = db.get(BackupRecord, backup_id)
 
     # Attempt to delete the file from its storage backend before removing the DB record.
     # If the storage delete fails we abort so the user can investigate (record stays intact).
@@ -310,12 +379,14 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
             try:
                 storage_service.delete_remote(storage.type, config, record.storage_path)
             except Exception as exc:
+                release_claim(db, backup_id)
                 raise HTTPException(
                     status_code=500,
                     detail=f"Failed to delete file from storage: {exc}",
                 )
             archive_deleted = True
 
+    # The claim row goes with the record (ON DELETE CASCADE).
     db.delete(record)
     db.commit()
     return {"archive_deleted": archive_deleted, "storage_missing": storage_missing}

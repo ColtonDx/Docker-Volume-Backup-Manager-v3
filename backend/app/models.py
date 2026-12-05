@@ -176,9 +176,32 @@ class RestoreTask(Base):
     # written before stopping them, so they can be restarted if the worker is
     # killed (timeout) or the application restarts mid-restore.
     containers_stopped = Column(Text, nullable=True)
+    # JSON list of the volumes this restore is about to write into, set just
+    # before the first import. Tells a killed restore's cleanup which volumes
+    # may be half-written and which orphaned helpers to remove.
+    volumes_touched = Column(Text, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
+
+
+class BackupDeleteClaim(Base):
+    """Marks a backup record whose deletion is in progress.
+
+    Deleting a record (by hand or by retention) first inserts this row, in a
+    single statement that fails if a restore of the record is queued or
+    running; a restore is only queued by a single statement that fails if a
+    claim exists. SQLite serialises the two, across processes (retention also
+    runs in the backup worker), so a delete can never slip in between a
+    restore's checks and its start. Claims are cleared at startup.
+    """
+
+    __tablename__ = "backup_delete_claims"
+
+    backup_id = Column(
+        Integer, ForeignKey("backup_records.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at = Column(DateTime, default=_utcnow)
 
 
 # ---------------------------------------------------------------------------
