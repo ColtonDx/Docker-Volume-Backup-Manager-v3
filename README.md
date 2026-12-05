@@ -486,6 +486,8 @@ The Restore page lists all recorded successful backups. Clicking Restore on a ba
 - **New volume(s)**: restore into new Docker volumes, one per volume in the backup (by default `<volume>-restored-<date>`; untick a volume to leave it out). The names must be valid Docker volume names and must not exist yet: an existing volume is never overwritten this way. No containers are stopped. New volumes whose import fails are removed again. Use this to inspect a backup or to recover single files without touching the running application.
 - **Download**: save the archive (`.tar.gz`, one folder per volume) to your computer. It is streamed from the storage backend exactly as stored; DVBM does not encrypt archives, so it can be opened with `tar -xzf`.
 
+If a restore to the original volumes times out or is interrupted (for example by a restart), its containers are left stopped rather than started on volumes that may be half-written; the Job Queue and Logs name the containers and volumes, so you can restore again or start them by hand. A backup with a queued or running restore is not deleted, by hand or by retention.
+
 Restores appear in the **Job Queue** while queued and running, with their target and current step, and stay listed with their result afterwards. They share the `MAX_CONCURRENT_BACKUPS` limit with backups. Restores and downloads are written to the Logs page. Restore does not create a new backup record.
 
 ### Config backup

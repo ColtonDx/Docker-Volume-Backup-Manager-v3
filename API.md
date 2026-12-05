@@ -507,16 +507,36 @@ background; follow it with `GET /restores/{restore_id}`.
 **Response `409`:** Target `original` only: the backup's job was deleted and
 the record has no stored container label, so the containers to stop cannot be
 determined safely. Any target: the storage backend the archive was written to
-has been deleted. Target `new`: a volume with one of the new names already exists  
-**Response `422`:** Invalid `target`, or a missing, invalid or duplicated new volume name  
+has been deleted, or the backup is being deleted. Target `new`: a volume with
+one of the new names already exists  
+**Response `422`:** Invalid `target`; `volume_map` sent without `"target": "new"`
+(it is never ignored, so a mistaken request cannot overwrite the originals); or
+a missing, invalid or duplicated volume name (names are compared after
+trimming spaces)  
 **Response `503`:** Target `new`: Docker could not be asked whether the volume exists
 
 A restore to the original volumes stops the containers matching the job's label
 (or, once the job is deleted, the label stored on the record) plus any running
 containers the backup itself stopped (`containers_stopped`), and restarts them
 afterwards. A restore to new volumes creates them (labelled
-`dvbm.restored-from-backup=<backup id>`), imports into them, and removes any it
-created if the restore fails.
+`dvbm.restored-from-backup=<backup id>` and `dvbm.restore-task=<restore id>`),
+imports into them, and removes any it created if the restore fails. Only volumes
+carrying that restore's own `dvbm.restore-task` label are ever removed; any it
+cannot remove are named in the restore's result.
+
+If a restore is killed (timeout), its worker dies, or the application restarts
+during it, the restore ends as `error` and:
+
+- target `original`: the containers it stopped are **left stopped**, because the
+  volumes may be half-written. DVBM helper containers still using those volumes
+  are removed. The result names the containers and the volumes that may be
+  incomplete: restore again, or start the containers by hand once the data has
+  been checked.
+- target `new`: the new volumes it created are removed (after any helper still
+  using them).
+
+A backup cannot be deleted, by hand or by retention, while a restore of it is
+queued or running, and a restore cannot be queued once a deletion has started.
 
 ---
 
@@ -525,6 +545,10 @@ created if the restore fails.
 Get a one-time URL for downloading the backup's archive in a browser, where the
 `Authorization` header cannot be sent. The ticket in the URL is valid for 60
 seconds, for this backup only, for a single download, and is revoked by logout.
+It is only used up by a download that starts: a request refused with `400`,
+`404` or `409` leaves it valid. Used tickets are tracked in memory per process,
+like the token version, which suits the default single-worker deployment; with
+several workers a ticket could be used once per worker within its 60 seconds.
 
 **Response `200`:**
 ```json
@@ -610,7 +634,7 @@ where it is.
 its storage backend no longer exists (`storage_missing: true`).
 
 **Response `404`:** Not found  
-**Response `409`:** A restore from this backup is queued or running  
+**Response `409`:** A restore from this backup is queued or running, or it is already being deleted  
 **Response `500`:** The remote delete failed; the record is kept
 
 ---
