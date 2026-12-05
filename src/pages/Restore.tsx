@@ -1,6 +1,6 @@
 import { useState, useMemo, useCallback, useEffect, useRef } from "react";
-import { useSearchParams } from "react-router-dom";
-import { RotateCcw, Search, RefreshCw, CheckCircle, Clock, Database, X, ArrowUp, ArrowDown, ArrowUpDown, FileUp, Trash2 } from "lucide-react";
+import { useLocation, useSearchParams } from "react-router-dom";
+import { RotateCcw, Search, RefreshCw, CheckCircle, Clock, Database, X, ArrowUp, ArrowDown, ArrowUpDown, FileUp, Trash2, Info, AlertTriangle } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -36,7 +36,16 @@ import {
 } from "@/components/ui/alert-dialog";
 import { fetchBackups, restoreBackup, deleteBackup, fetchJobs, importBackups } from "@/api";
 import type { BackupRecord } from "@/api/types";
-import { RESTORE_BACKUP_PARAM, backupRowId, parseBackupParam } from "@/lib/links";
+import {
+  RESTORE_BACKUP_PARAM,
+  RESTORE_LIST_LIMIT,
+  WARNING_NOT_RESTORABLE_REASON,
+  backupLinkNotice,
+  backupRowId,
+  isRestorable,
+  parseBackupParam,
+} from "@/lib/links";
+import { useBackupLink } from "@/hooks/useBackupLink";
 
 function formatSize(bytes: number | null): string {
   if (!bytes) return "—";
@@ -84,50 +93,61 @@ export default function Restore() {
   }, [sortKey]);
 
   // Only fetch restorable backups (success + warning)
-  const { data: successBackups = [], isLoading: loadingSuccess, refetch: refetchSuccess } = useQuery({
+  const { data: successBackups = [], isLoading: loadingSuccess, error: successError, refetch: refetchSuccess } = useQuery({
     queryKey: ["backups", "success"],
-    queryFn: () => fetchBackups({ status: "success", limit: 500 }),
+    queryFn: () => fetchBackups({ status: "success", limit: RESTORE_LIST_LIMIT }),
   });
-  const { data: warningBackups = [], isLoading: loadingWarning, refetch: refetchWarning } = useQuery({
+  const { data: warningBackups = [], isLoading: loadingWarning, error: warningError, refetch: refetchWarning } = useQuery({
     queryKey: ["backups", "warning"],
-    queryFn: () => fetchBackups({ status: "warning", limit: 500 }),
+    queryFn: () => fetchBackups({ status: "warning", limit: RESTORE_LIST_LIMIT }),
   });
+  const listsError = successError ?? warningError ?? null;
   const isLoading = loadingSuccess || loadingWarning;
   const backups = useMemo(() =>
     [...successBackups, ...warningBackups].sort((a, b) =>
       new Date(b.started_at).getTime() - new Date(a.started_at).getTime()
     ), [successBackups, warningBackups]);
 
-  const refetch = () => { refetchSuccess(); refetchWarning(); };
+  const refetchLists = useCallback(
+    () => Promise.all([refetchSuccess(), refetchWarning()]),
+    [refetchSuccess, refetchWarning],
+  );
+  const refetch = () => { refetchLists(); };
 
   // A link from elsewhere (e.g. a job's backup history) can name one backup
-  // with ?backup=<id>: scroll to its row, highlight it and move focus there,
-  // so the next Tab reaches that row's Restore button.
+  // with ?backup=<id>. It is resolved against the list (refetching it, then
+  // looking the backup up by id if needed); the row is then scrolled to,
+  // highlighted and focused, so the next Tab reaches its Restore button.
   const [searchParams] = useSearchParams();
+  const location = useLocation();
   const focusBackupId = parseBackupParam(searchParams.get(RESTORE_BACKUP_PARAM));
-  const scrolledFor = useRef<number | null>(null);
-  useEffect(() => {
-    if (focusBackupId === null || isLoading || scrolledFor.current === focusBackupId) return;
-    scrolledFor.current = focusBackupId;
-    const row = document.getElementById(backupRowId(focusBackupId));
-    if (row) {
-      row.scrollIntoView?.({ block: "center", behavior: "smooth" });
-      row.focus({ preventScroll: true });
-    } else {
-      toast.info(`Backup #${focusBackupId} is not in the list of restorable backups`);
-    }
-  }, [focusBackupId, isLoading]);
+  const linkOutcome = useBackupLink({
+    targetId: focusBackupId,
+    locationKey: location.key,
+    backups,
+    listsSettled: !isLoading,
+    listsError,
+    refetchLists,
+  });
+  const linkNotice = focusBackupId === null ? null : backupLinkNotice(focusBackupId, linkOutcome);
+  const addedBackup = linkOutcome.kind === "found" && linkOutcome.added ? linkOutcome.record : null;
+  // Rows shown in the table: the loaded lists plus a linked backup that is
+  // older than the loaded window. Summary cards keep counting the lists only.
+  const listedBackups = useMemo(
+    () => (addedBackup ? [...backups, addedBackup] : backups),
+    [backups, addedBackup],
+  );
 
   // Get jobs list for the filter dropdown
   const { data: jobs = [] } = useQuery({ queryKey: ["jobs"], queryFn: fetchJobs });
 
   // Derive unique job names and volume names from the backup data
-  const jobNames = useMemo(() => [...new Set(backups.map((b) => b.job_name))].sort(), [backups]);
+  const jobNames = useMemo(() => [...new Set(listedBackups.map((b) => b.job_name))].sort(), [listedBackups]);
   const allVolumes = useMemo(() => {
     const set = new Set<string>();
-    backups.forEach((b) => b.volumes_backed_up.forEach((v) => set.add(v)));
+    listedBackups.forEach((b) => b.volumes_backed_up.forEach((v) => set.add(v)));
     return [...set].sort();
-  }, [backups]);
+  }, [listedBackups]);
 
   const restoreMutation = useMutation({
     mutationFn: restoreBackup,
@@ -170,7 +190,7 @@ export default function Restore() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const filtered = useMemo(() => backups.filter((b) => {
+  const filtered = useMemo(() => listedBackups.filter((b) => {
     // Text search
     if (search) {
       const s = search.toLowerCase();
@@ -194,7 +214,7 @@ export default function Restore() {
       if (new Date(b.started_at) > to) return false;
     }
     return true;
-  }), [backups, search, jobFilter, volumeFilter, dateFrom, dateTo]);
+  }), [listedBackups, search, jobFilter, volumeFilter, dateFrom, dateTo]);
 
   const hasActiveFilters = search || jobFilter !== "all" || volumeFilter || dateFrom || dateTo;
   const clearFilters = () => { setSearch(""); setJobFilter("all"); setVolumeFilter(""); setDateFrom(""); setDateTo(""); };
@@ -217,6 +237,24 @@ export default function Restore() {
     });
     return arr;
   }, [filtered, sortKey, sortDir]);
+
+  // Scroll to and focus the linked row once per navigation (keyed on the
+  // location, so following a link to the same backup again refocuses it).
+  // If filters hide the row, clear them and try again on the next render.
+  const focusedFor = useRef<string | null>(null);
+  const linkedRowId = linkOutcome.kind === "found" ? linkOutcome.record.id : null;
+  useEffect(() => {
+    if (linkedRowId === null || focusedFor.current === location.key) return;
+    const row = document.getElementById(backupRowId(linkedRowId));
+    if (!row) {
+      setSearch(""); setJobFilter("all"); setVolumeFilter(""); setDateFrom(""); setDateTo("");
+      return;
+    }
+    focusedFor.current = location.key;
+    row.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    row.focus({ preventScroll: true });
+    // `sorted` is the rendered row set: re-check once cleared filters reveal the row.
+  }, [linkedRowId, location.key, sorted]);
 
   const SortIcon = ({ col }: { col: SortKey }) => {
     if (sortKey !== col) return <ArrowUpDown className="h-3 w-3 ml-1 opacity-40" />;
@@ -278,6 +316,25 @@ export default function Restore() {
           </CardContent>
         </Card>
       </div>
+
+      {linkNotice && (
+        <div
+          role="status"
+          data-testid="backup-link-notice"
+          className={`mb-4 flex items-start gap-3 rounded-lg border p-4 text-sm ${
+            linkNotice.tone === "error"
+              ? "border-destructive/50 text-destructive"
+              : linkNotice.tone === "warning"
+                ? "border-warning/50 text-warning"
+                : "border-border text-foreground"
+          }`}
+        >
+          {linkNotice.tone === "info"
+            ? <Info className="h-4 w-4 mt-0.5 shrink-0" />
+            : <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />}
+          <p>{linkNotice.text}</p>
+        </div>
+      )}
 
       <Card className="glass-panel border-border animate-fade-in">
         <CardHeader className="border-b border-border">
@@ -350,7 +407,9 @@ export default function Restore() {
             <div className="p-8 text-center text-muted-foreground">Loading backups...</div>
           ) : filtered.length === 0 ? (
             <div className="p-8 text-center text-muted-foreground">
-              {backups.length === 0 ? "No restorable backups found. Run a backup job first." : "No backups match the current filters."}
+              {listsError
+                ? `Could not load backups: ${listsError.message}`
+                : listedBackups.length === 0 ? "No restorable backups found. Run a backup job first." : "No backups match the current filters."}
             </div>
           ) : (
             <Table>
@@ -384,7 +443,7 @@ export default function Restore() {
                         <div className="h-8 w-8 rounded-lg bg-secondary flex items-center justify-center">
                           <Database className="h-4 w-4 text-muted-foreground" />
                         </div>
-                        <span className="font-medium">{backup.job_name || "Unknown job"}</span>
+                        <span className="font-medium whitespace-nowrap">{backup.job_name || "Unknown job"}</span>
                         {backup.job_id === null && (
                           <span className="text-xs text-muted-foreground">(job deleted)</span>
                         )}
@@ -405,11 +464,22 @@ export default function Restore() {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-2">
+                        {!isRestorable(backup) && (
+                          <span
+                            id={`backup-reason-${backup.id}`}
+                            title={WARNING_NOT_RESTORABLE_REASON}
+                            className="text-xs text-muted-foreground whitespace-nowrap"
+                          >
+                            Not restorable
+                            <span className="sr-only">: {WARNING_NOT_RESTORABLE_REASON.toLowerCase()}</span>
+                          </span>
+                        )}
                         <Button
                           variant="outline"
                           size="sm"
                           className="gap-1.5 border-border"
-                          disabled={restoreMutation.isPending}
+                          disabled={restoreMutation.isPending || !isRestorable(backup)}
+                          aria-describedby={isRestorable(backup) ? undefined : `backup-reason-${backup.id}`}
                           onClick={() => setRestoreId(backup.id)}
                         >
                           <RotateCcw className="h-3.5 w-3.5" />

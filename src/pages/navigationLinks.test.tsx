@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 import type { BackupRecord, DashboardStats, JobDetailStats } from "@/api/types";
 
@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   fetchDashboard: vi.fn(),
   fetchJobStats: vi.fn(),
   fetchBackups: vi.fn(),
+  fetchBackup: vi.fn(),
   fetchJobs: vi.fn(),
   restoreBackup: vi.fn(),
   deleteBackup: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock("@/api", () => api);
 import Dashboard from "./Dashboard";
 import JobDetail from "./JobDetail";
 import Restore from "./Restore";
+import { ApiError } from "@/api/client";
 
 function record(overrides: Partial<BackupRecord>): BackupRecord {
   return {
@@ -44,8 +46,19 @@ function LocationProbe() {
   return <div data-testid="location">{loc.pathname + loc.search}</div>;
 }
 
-function renderAt(path: string, routes: ReactNode) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+let navigateTo: (to: string) => void = () => {};
+function NavigateHandle() {
+  const navigate = useNavigate();
+  navigateTo = navigate;
+  return null;
+}
+
+function newClient() {
+  // Same staleTime as the app, so cached lists are served without refetching.
+  return new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+}
+
+function renderAt(path: string, routes: ReactNode, client: QueryClient = newClient()) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
@@ -54,6 +67,7 @@ function renderAt(path: string, routes: ReactNode) {
           <Route path="*" element={null} />
         </Routes>
         <LocationProbe />
+        <NavigateHandle />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -127,6 +141,7 @@ describe("Job detail backup history", () => {
     recent_backups: [
       record({ id: 21, status: "success" }),
       record({ id: 22, status: "error", volumes_backed_up: ["failed_vol"] }),
+      record({ id: 23, status: "warning", volumes_backed_up: ["warn_vol"] }),
     ],
     logs: [],
     schedule_info: null,
@@ -147,46 +162,130 @@ describe("Job detail backup history", () => {
     expect(screen.getByTestId("location").textContent).toContain("/restore?backup=21");
   });
 
-  it("does not link a failed backup, which has no restore entry", async () => {
+  it("does not link failed or warning backups, which cannot be restored", async () => {
     api.fetchJobStats.mockResolvedValue(stats);
     renderAt("/jobs/3", <Route path="/jobs/:id" element={<JobDetail />} />);
 
     await screen.findByText("failed_vol");
     expect(screen.queryByRole("link", { name: /backup #22/ })).toBeNull();
+    // Warning backups cannot be restored by the backend either.
+    expect(screen.queryByRole("link", { name: /backup #23/ })).toBeNull();
+    expect(screen.getAllByRole("link")).toHaveLength(1);
   });
 });
 
-describe("Restore page backup target", () => {
-  beforeEach(() => {
+describe("Restore page backup link", () => {
+  const listed = [record({ id: 31 }), record({ id: 32, started_at: "2026-12-02T10:00:00Z" })];
+  const warning = [record({ id: 40, status: "warning", started_at: "2026-11-30T10:00:00Z" })];
+
+  function serveLists(success: BackupRecord[], warn: BackupRecord[] = warning) {
     api.fetchBackups.mockImplementation((params?: { status?: string }) =>
-      Promise.resolve(
-        params?.status === "success"
-          ? [record({ id: 31 }), record({ id: 32, started_at: "2026-12-02T10:00:00Z" })]
-          : [],
-      ),
+      Promise.resolve(params?.status === "success" ? success : warn),
     );
+  }
+
+  const restoreRoute = <Route path="/restore" element={<Restore />} />;
+  const notice = () => screen.queryByTestId("backup-link-notice");
+  const rowOf = (id: number) => document.getElementById(`backup-row-${id}`);
+
+  beforeEach(() => {
+    serveLists(listed);
     api.fetchJobs.mockResolvedValue([]);
   });
 
   it("highlights and focuses the backup named in the URL", async () => {
-    renderAt("/restore?backup=31", <Route path="/restore" element={<Restore />} />);
+    renderAt("/restore?backup=31", restoreRoute);
 
-    const row = await screen.findByText("#31").then((cell) => cell.closest("tr")!);
-    expect(row.getAttribute("id")).toBe("backup-row-31");
-    expect(row.getAttribute("aria-current")).toBe("true");
-    expect(document.activeElement).toBe(row);
-
-    const other = screen.getByText("#32").closest("tr")!;
-    expect(other.hasAttribute("aria-current")).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(31)));
+    expect(rowOf(31)!.getAttribute("aria-current")).toBe("true");
+    expect(rowOf(32)!.hasAttribute("aria-current")).toBe(false);
+    expect(notice()).toBeNull();
+    expect(api.fetchBackup).not.toHaveBeenCalled();
   });
 
-  it("keeps the row's Restore and Delete buttons working without navigating", async () => {
-    renderAt("/restore?backup=31", <Route path="/restore" element={<Restore />} />);
+  it("refetches a cached list that lacks a just-finished backup before deciding", async () => {
+    const client = newClient();
+    client.setQueryData(["backups", "success"], listed);
+    client.setQueryData(["backups", "warning"], warning);
+    const fresh = record({ id: 35, started_at: "2026-12-05T10:00:00Z" });
+    serveLists([fresh, ...listed]);
 
-    const row = await screen.findByText("#31").then((cell) => cell.closest("tr")!);
-    fireEvent.click(within(row).getByRole("button", { name: /Restore/ }));
+    renderAt("/restore?backup=35", restoreRoute, client);
+
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(35)));
+    expect(api.fetchBackups).toHaveBeenCalledWith(expect.objectContaining({ status: "success" }));
+    expect(api.fetchBackup).not.toHaveBeenCalled();
+    expect(notice()).toBeNull();
+  });
+
+  it("fetches a backup outside the loaded window by id and adds it to the list", async () => {
+    api.fetchBackup.mockResolvedValue(record({ id: 7, started_at: "2025-01-01T10:00:00Z" }));
+    renderAt("/restore?backup=7", restoreRoute);
+
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(7)));
+    expect(api.fetchBackup).toHaveBeenCalledWith(7);
+    expect(notice()!.textContent).toContain("older than the newest 500");
+    expect(within(rowOf(7)!).getByRole("button", { name: /Restore/ }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("says when the backup does not exist", async () => {
+    api.fetchBackup.mockRejectedValue(new ApiError(404, "Backup record not found"));
+    renderAt("/restore?backup=99", restoreRoute);
+
+    await waitFor(() => expect(notice()!.textContent).toBe("Backup #99 was not found. It may have been deleted."));
+  });
+
+  it("says when the backup failed", async () => {
+    api.fetchBackup.mockResolvedValue(record({ id: 50, status: "error", error_message: "volume busy" }));
+    renderAt("/restore?backup=50", restoreRoute);
+
+    await waitFor(() =>
+      expect(notice()!.textContent).toBe("Backup #50 failed, so there is no archive to restore: volume busy"),
+    );
+    expect(rowOf(50)).toBeNull();
+  });
+
+  it("explains that a warning backup cannot be restored and disables its Restore button", async () => {
+    renderAt("/restore?backup=40", restoreRoute);
+
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(40)));
+    expect(notice()!.textContent).toContain("finished with warnings and cannot be restored");
+    const button = within(rowOf(40)!).getByRole("button", { name: /Restore/ });
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(rowOf(40)!.textContent).toContain("only successful backups can be restored");
+    // Successful rows keep a working Restore button that opens its dialog.
+    fireEvent.click(within(rowOf(31)!).getByRole("button", { name: /Restore/ }));
     expect((await screen.findByRole("alertdialog")).textContent).toContain("Restore Backup");
-    expect(screen.getByTestId("location").textContent).toContain("/restore?backup=31");
-    expect(api.restoreBackup).not.toHaveBeenCalled();
+  });
+
+  it("reports a list loading error instead of claiming the backup is not restorable", async () => {
+    api.fetchBackups.mockImplementation((params?: { status?: string }) =>
+      params?.status === "success" ? Promise.resolve(listed) : Promise.reject(new Error("Request failed: 500")),
+    );
+    renderAt("/restore?backup=77", restoreRoute);
+
+    await waitFor(() =>
+      expect(notice()!.textContent).toBe(
+        "Could not load the backup list, so backup #77 cannot be shown: Request failed: 500",
+      ),
+    );
+    expect(api.fetchBackup).not.toHaveBeenCalled();
+  });
+
+  it("refocuses when the same backup is linked again after another", async () => {
+    renderAt("/restore?backup=31", restoreRoute);
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(31)));
+
+    act(() => navigateTo("/restore?backup=32"));
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(32)));
+
+    act(() => navigateTo("/restore?backup=31"));
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(31)));
+
+    // Following a link to the same backup again (a new navigation) refocuses it.
+    act(() => (document.activeElement as HTMLElement).blur());
+    expect(document.activeElement).not.toBe(rowOf(31));
+    act(() => navigateTo("/restore?backup=31"));
+    await waitFor(() => expect(document.activeElement).toBe(rowOf(31)));
   });
 });

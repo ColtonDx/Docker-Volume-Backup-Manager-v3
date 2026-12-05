@@ -225,10 +225,9 @@ export default function JobDetail() {
                     <Link
                       key={record.id}
                       to={restorePath}
-                      title="Open this backup on the Restore page"
+                      aria-label={`Open backup #${record.id} on the Restore page`}
                       className={`${rowClass} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring`}
                     >
-                      <span className="sr-only">Open backup #{record.id} on the Restore page: </span>
                       {rowContent}
                     </Link>
                   ) : (
