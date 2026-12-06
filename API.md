@@ -147,10 +147,33 @@ when they are no longer needed.
 
 Manually trigger a backup job immediately (runs in background).
 
+**Query:** `force=true` to run a job that needs attention (see below).
+
 **Response `200`:**
 ```json
 { "message": "Backup job 'my-app' triggered" }
 ```
+
+**Response `409`:** The job needs attention (`attention_reason` is set) and
+`force=true` was not given:
+`{"detail": {"code": "job_needs_attention", "message": "..."}}`
+
+---
+
+### `POST /jobs/{job_id}/acknowledge-attention`
+
+Confirm that a job flagged after an incomplete restore has been fixed. Clears
+`attention_reason` / `attention_since` and resumes its scheduled backups and
+retention.
+
+A job is flagged when a restore to the original volumes stops after a volume
+may have been written. Jobs flagged are the restored backup's job and any job
+whose backups include one of the incomplete volumes. While flagged, scheduled
+backups are skipped and retention deletes nothing for the job (a backup of
+broken data could otherwise rotate out the good backups); `GET /jobs` and
+`GET /jobs/{id}` show the reason, and manual runs need `force=true`.
+
+**Response `200`:** `{ "message": "Job 'my-app' resumed" }`
 
 ---
 
@@ -470,22 +493,163 @@ Get a single backup record.
 
 ### `POST /backups/{backup_id}/restore`
 
-Restore volumes from a backup record. Only works on `status = "success"` records.
+Restore a backup record. Only works on `status = "success"` records. The
+restore is queued (it shares the backup concurrency limit) and runs in the
+background; follow it with `GET /restores/{restore_id}`.
+
+**Request body (optional):**
+```json
+{ "target": "original" }
+```
+```json
+{ "target": "new", "volume_map": { "app_db": "app_db-restored-20261205" } }
+```
+
+- No body, or `"target": "original"`: overwrite the original volumes (the
+  behaviour of earlier versions; existing clients need no change).
+- `"target": "new"`: restore into new volumes. `volume_map` maps each volume in
+  the backup to restore to a new volume name (a subset is allowed). Names must
+  follow Docker's rule (`[A-Za-z0-9][A-Za-z0-9_.-]+`, at most 255 characters)
+  and must not exist yet: an existing volume is never overwritten this way. No
+  container is stopped or touched. Records found by an import scan do not list
+  their volumes; for those, name the volume as it appears in the archive, and
+  the restore fails before creating anything if the archive does not contain it.
 
 **Response `200`:**
 ```json
-{ "message": "Restore initiated from backup #42" }
+{
+  "message": "Restore initiated from backup #42",
+  "restore_id": 7,
+  "target": "original",
+  "volume_map": {}
+}
 ```
 
 **Response `400`:** Not a successful backup  
 **Response `404`:** Not found  
-**Response `409`:** The backup's job was deleted and the record has no stored
-container label, so the containers to stop cannot be determined safely; or the
-storage backend the archive was written to has been deleted
+**Response `409`:** Target `original` only: the backup's job was deleted and
+the record has no stored container label, so the containers to stop cannot be
+determined safely. Any target: the storage backend the archive was written to
+has been deleted, or the backup is being deleted. Target `new`: a volume with
+one of the new names already exists  
+**Response `422`:** Invalid `target`; `volume_map` sent without `"target": "new"`
+(it is never ignored, so a mistaken request cannot overwrite the originals); or
+a missing, invalid or duplicated volume name (names are compared after
+trimming spaces)  
+**Response `503`:** Target `new`: Docker could not be asked whether the volume exists
 
-A restore stops the containers matching the job's label (or, once the job is
-deleted, the label stored on the record) plus any running containers the backup
-itself stopped (`containers_stopped`), and restarts them afterwards.
+A restore to the original volumes stops the containers matching the job's label
+(or, once the job is deleted, the label stored on the record) plus any running
+containers the backup itself stopped (`containers_stopped`), and restarts them
+afterwards. A restore to new volumes creates them (labelled
+`dvbm.restored-from-backup=<backup id>` and `dvbm.restore-task=<restore id>`),
+imports into them, and removes any it created if the restore fails. Only volumes
+carrying that restore's own `dvbm.restore-task` label are ever removed; any it
+cannot remove are named in the restore's result.
+
+A restore to the original volumes restarts its containers only if every volume
+was restored. If it fails, is killed (timeout), its worker dies, or the
+application restarts during it, it ends as `error` and:
+
+- after a volume may have been written: the containers it stopped are **left
+  stopped**, because the volumes may be half-written. This restore's own helper
+  containers still using them are removed. The result names the containers and
+  the volumes that may be incomplete (restore again, or start the containers by
+  hand once the data has been checked), and the affected jobs are flagged as
+  needing attention (see `POST /jobs/{job_id}/acknowledge-attention`).
+- before any volume was written (e.g. while downloading or checking the
+  archive): the data is unchanged and the containers are started again.
+
+A restore to new volumes that fails or is killed removes the new volumes it
+created (after its own helpers still using them).
+
+Helper containers are labelled with this installation's id and the run that
+owns them; cleanup never removes another run's or another installation's
+helper.
+
+A backup cannot be deleted, by hand or by retention, while a restore of it is
+queued or running, and a restore cannot be queued once a deletion has started.
+A deletion's claim is released however the delete ends; one left by a killed
+process expires after 30 minutes.
+
+---
+
+### `POST /backups/{backup_id}/download-ticket`
+
+Get a one-time URL for downloading the backup's archive in a browser, where the
+`Authorization` header cannot be sent. The ticket in the URL is valid for 60
+seconds, for this backup only, for a single download, and is revoked by logout.
+It is only used up by a download that starts: a request refused with `400`,
+`404` or `409` leaves it valid. Used tickets are tracked in memory per process,
+like the token version, which suits the default single-worker deployment; with
+several workers a ticket could be used once per worker within its 60 seconds.
+
+**Response `200`:**
+```json
+{ "url": "/api/backups/42/download?ticket=eyJ...", "expires_in": 60 }
+```
+
+**Response `400`:** Not a completed (`success` or `warning`) backup  
+**Response `404`:** Not found, or no archive recorded  
+**Response `409`:** The archive's storage backend has been deleted
+
+---
+
+### `GET /backups/{backup_id}/download`
+
+Stream the backup archive. Authenticate with the usual bearer token or with
+`?ticket=` from `/download-ticket`. The archive is streamed from its storage
+backend (local, S3, FTP/SFTP or rclone) without being copied to disk or held in
+memory.
+
+DVBM does not encrypt archives, so the bytes are exactly the archive as stored
+(a gzip-compressed tar with one folder per volume). If archive encryption is
+ever added, this endpoint is to keep returning the stored (encrypted) archive,
+never a decrypted copy.
+
+**Response `200`:** `application/gzip`, with
+`Content-Disposition: attachment; filename="<archive name>"` and, when the
+backend reports it, `Content-Length`  
+**Response `401`:** No valid token or ticket  
+**Response `400` / `404` / `409`:** As for `/download-ticket`; `404` also when
+the archive is missing from storage  
+**Response `502`:** The storage backend could not be read
+
+Each download is logged: `info` when it starts, `success` when it completes,
+`error` or `warning` if it fails or the connection closes early.
+
+---
+
+### `GET /restores`
+
+Restores, newest first (shown in the Job Queue). Query: `active=true` for only
+queued and running restores, `backup_id=`, `limit=` (default 50, max 500).
+
+**Response `200`:** `RestoreTask[]`
+```json
+[{
+  "id": 7,
+  "backup_id": 42,
+  "job_name": "app",
+  "target": "new",
+  "volume_map": { "app_db": "app_db-restored-20261205" },
+  "status": "running",
+  "stage": "Importing volume app_db-restored-20261205 (1/1)",
+  "message": null,
+  "created_at": "2026-12-05T12:00:00",
+  "started_at": "2026-12-05T12:00:01",
+  "completed_at": null
+}]
+```
+
+`status` is `queued`, `running`, `success`, `warning` (some volumes failed) or
+`error`; `stage` describes a queued or running restore and `message` the result.
+`backup_id` becomes `null` if the backup record is later deleted.
+
+### `GET /restores/{restore_id}`
+
+**Response `200`:** `RestoreTask`  
+**Response `404`:** Not found
 
 ---
 
@@ -504,6 +668,7 @@ where it is.
 its storage backend no longer exists (`storage_missing: true`).
 
 **Response `404`:** Not found  
+**Response `409`:** A restore from this backup is queued or running, or it is already being deleted  
 **Response `500`:** The remote delete failed; the record is kept
 
 ---

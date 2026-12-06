@@ -668,6 +668,21 @@ def _m005_saved_extras(cur) -> list[str]:
     ]
 
 
+def _m006_add_job_attention(conn) -> None:
+    """Add attention_reason / attention_since to backup_jobs.
+
+    Set when a restore left a job's volumes incomplete: scheduled backups and
+    retention pause for that job until the user confirms it has been fixed.
+    """
+    result = conn.execute(text("PRAGMA table_info(backup_jobs)"))
+    existing = {row[1] for row in result}
+    if "attention_reason" not in existing:
+        conn.execute(text("ALTER TABLE backup_jobs ADD COLUMN attention_reason TEXT"))
+    if "attention_since" not in existing:
+        conn.execute(text("ALTER TABLE backup_jobs ADD COLUMN attention_since DATETIME"))
+    conn.commit()
+
+
 # Registry: (version, description, function)
 # APPEND ONLY — never edit or remove existing rows.
 MIGRATIONS: list[tuple[int, str, object]] = [
@@ -676,6 +691,7 @@ MIGRATIONS: list[tuple[int, str, object]] = [
     (3, "add timeout_seconds to backup_jobs", _m003_add_job_timeout),
     (4, "normalize stored timezone to valid IANA key", _m004_normalize_timezone),
     (5, "keep backup records when their job is deleted", _m005_keep_history_on_job_delete),
+    (6, "add attention_reason and attention_since to backup_jobs", _m006_add_job_attention),
 ]
 
 

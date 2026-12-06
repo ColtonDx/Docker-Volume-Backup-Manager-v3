@@ -71,10 +71,10 @@ def test_partial_export_failure_is_recorded_as_warning(
 
     real_export = docker_module.docker_service.export_volume
 
-    def flaky_export(volume_name, dest_dir):
+    def flaky_export(volume_name, dest_dir, **kwargs):
         if volume_name == vol_bad:
             return None
-        return real_export(volume_name, dest_dir)
+        return real_export(volume_name, dest_dir, **kwargs)
 
     with patch.object(
         docker_module.docker_service, "export_volume", side_effect=flaky_export
@@ -112,7 +112,7 @@ def test_failed_export_does_not_leave_an_empty_directory(
 
     real_export = docker_module.docker_service.export_volume
 
-    def flaky_export(volume_name, dest_dir):
+    def flaky_export(volume_name, dest_dir, **kwargs):
         if volume_name == vol_bad:
             # Mimic a real failure: the helper container errors after the
             # output directory has already been created.
@@ -120,7 +120,7 @@ def test_failed_export_does_not_leave_an_empty_directory(
 
             os.makedirs(os.path.join(dest_dir, volume_name), exist_ok=True)
             raise RuntimeError("simulated docker failure")
-        return real_export(volume_name, dest_dir)
+        return real_export(volume_name, dest_dir, **kwargs)
 
     with patch.object(
         docker_module.docker_service, "export_volume", side_effect=flaky_export

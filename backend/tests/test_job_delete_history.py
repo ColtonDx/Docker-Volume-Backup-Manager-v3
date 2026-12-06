@@ -180,7 +180,8 @@ def test_records_of_deleted_job_are_listed_and_restorable(client, seeded):
     with patch("app.routers.backups.backup_service.restore_backup") as restore:
         res = client.post(f"/api/backups/{seeded['record_ids'][0]}/restore")
     assert res.status_code == 200, res.text
-    restore.assert_called_once_with(seeded["record_ids"][0])
+    # The second argument is the restore task tracking it in the job queue.
+    restore.assert_called_once_with(seeded["record_ids"][0], res.json()["restore_id"])
 
 
 def test_restore_of_deleted_job_record_uses_record_storage(client, seeded):

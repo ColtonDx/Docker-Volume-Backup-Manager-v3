@@ -5,7 +5,10 @@ import { DataCard } from "@/components/ui/DataCard";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { Link } from "react-router-dom";
 import { fetchDashboard } from "@/api";
+import { AttentionBanner } from "@/components/AttentionBanner";
+import { jobDetailPath } from "@/lib/links";
 
 interface GaugeDisplayProps {
   value: number;
@@ -61,6 +64,7 @@ export default function Dashboard() {
   return (
     <div>
       <PageHeader title="Dashboard" description="Overview of your Docker container backup system" />
+      <AttentionBanner />
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <DataCard title="Total Backup Jobs" value={stats.total_jobs} subtitle={`${stats.active_jobs} active`} icon={Database} href="/jobs" />
@@ -113,7 +117,21 @@ export default function Dashboard() {
                         <Database className="h-4 w-4 text-muted-foreground" />
                       </div>
                       <div>
-                        <p className="font-medium text-sm">{job.job_name}</p>
+                        <p className="font-medium text-sm">
+                          {job.job_id != null ? (
+                            <Link
+                              to={jobDetailPath(job.job_id)}
+                              className="rounded-sm hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                            >
+                              {job.job_name}
+                            </Link>
+                          ) : (
+                            <>
+                              {job.job_name || "Unknown job"}
+                              <span className="ml-1 text-xs font-normal text-muted-foreground">(job deleted)</span>
+                            </>
+                          )}
+                        </p>
                         <p className="text-xs text-muted-foreground">
                           {job.volumes_backed_up?.join(", ") || "—"}
                         </p>

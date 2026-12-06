@@ -20,6 +20,7 @@ from app.routers import (
     jobs,
     logs,
     notifications,
+    restores,
     rotations,
     schedules,
     settings as settings_router,
@@ -185,6 +186,49 @@ def _recover_interrupted_jobs() -> None:
         _log.warning("Interrupted-job recovery failed: %s", exc)
 
 
+def _recover_interrupted_restores() -> None:
+    """Fail restore tasks left queued or running by the last process.
+
+    Their worker died with that process. They are handled like a killed
+    restore: containers a restore to the original volumes stopped are left
+    stopped (the volumes may be half-written), orphaned helpers are removed,
+    and incomplete new volumes are removed by their task label. Stale delete
+    claims are cleared, since no deletion survives a restart.
+    """
+    import logging
+    _log = logging.getLogger(__name__)
+    try:
+        from app.database import SessionLocal
+        from app.models import RestoreTask
+        from app.services.backup_claims import clear_all_claims
+        from app.services.backup_service import backup_service
+
+        db = SessionLocal()
+        try:
+            stale = [
+                (t.id, t.status)
+                for t in db.query(RestoreTask)
+                .filter(RestoreTask.status.in_(("queued", "running")))
+                .all()
+            ]
+            clear_all_claims(db)
+        finally:
+            db.close()
+        for task_id, status in stale:
+            reason = (
+                "interrupted by an application restart"
+                if status == "running"
+                else "interrupted by an application restart before it started"
+            )
+            backup_service._fail_unfinished_restore(
+                task_id, reason, worker_cleaned_up=(status == "queued")
+            )
+        if stale:
+            _log.warning("Marked %d interrupted restore(s) as failed on startup", len(stale))
+    except Exception as exc:
+        _log.warning("Interrupted-restore recovery failed: %s", exc)
+
+
 def _sweep_backup_temp_dir() -> None:
     """Remove archives left behind by an interrupted or failed run."""
     import logging
@@ -219,6 +263,7 @@ async def lifespan(app: FastAPI):
     settings.validate_secrets()
     init_db()
     _recover_interrupted_jobs()
+    _recover_interrupted_restores()
     _sweep_backup_temp_dir()
     _configure_timezone_on_startup()
     _sync_rclone_config_on_startup()
@@ -265,6 +310,8 @@ app.include_router(schedules.router, prefix="/api/schedules", tags=["schedules"]
 app.include_router(storages.router, prefix="/api/storages", tags=["storages"])
 app.include_router(rotations.router, prefix="/api/rotations", tags=["rotations"])
 app.include_router(backups.router, prefix="/api/backups", tags=["backups"])
+app.include_router(backups.download_router, prefix="/api/backups", tags=["backups"])
+app.include_router(restores.router, prefix="/api/restores", tags=["restores"])
 app.include_router(logs.router, prefix="/api/logs", tags=["logs"])
 app.include_router(notifications.router, prefix="/api/notifications", tags=["notifications"])
 app.include_router(settings_router.router, prefix="/api/settings", tags=["settings"])

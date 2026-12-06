@@ -26,6 +26,7 @@ import {
   Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { fetchJobs, createJob, updateJob, deleteJob, runJob, pauseJob, resumeJob, fetchStorages, fetchSchedules, fetchRotations, fetchSettings } from "@/api";
+import { confirmRunDespiteAttention } from "@/lib/jobAttention";
 import type { BackupJob } from "@/api/types";
 
 type SortKey = "name" | "label" | "containers" | "storage" | "schedule" | "status" | "last_run";
@@ -169,7 +170,7 @@ export default function BackupJobs() {
   });
 
   const runMutation = useMutation({
-    mutationFn: runJob,
+    mutationFn: ({ id, force }: { id: number; force: boolean }) => runJob(id, force),
     onSuccess: (res) => { toast.success(res.message); invalidate(); },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -229,7 +230,9 @@ export default function BackupJobs() {
   };
 
   const handleBulkRun = () => {
-    void runBulk(Array.from(selectedIds), runJob, "Triggered");
+    const selected = jobs.filter((j) => selectedIds.has(j.id));
+    if (!confirmRunDespiteAttention(selected)) return;
+    void runBulk(Array.from(selectedIds), (id) => runJob(id, true), "Triggered");
   };
 
   const handleBulkEnable = () => {
@@ -528,7 +531,7 @@ export default function BackupJobs() {
                       <div className="flex items-center justify-end gap-1.5">
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => runMutation.mutate(job.id)} disabled={runMutation.isPending}>
+                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => { if (confirmRunDespiteAttention([job])) runMutation.mutate({ id: job.id, force: Boolean(job.attention_reason) }); }} disabled={runMutation.isPending}>
                               <Play className="h-4 w-4" />
                             </Button>
                           </TooltipTrigger>

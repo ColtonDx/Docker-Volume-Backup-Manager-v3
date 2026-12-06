@@ -43,6 +43,34 @@ def create_docker_client():
     return client
 
 
+def _load_or_create_instance_id() -> str:
+    """This installation's id, created once in DATA_DIR.
+
+    A file rather than a settings row: settings are exported, imported into
+    other installations and wiped by a reset, any of which would let two
+    instances share an id. Created with O_EXCL so concurrent processes agree.
+    """
+    import uuid
+
+    from app.config import settings
+
+    path = settings.DATA_DIR / ".instance_id"
+    settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        for _ in range(50):
+            value = path.read_text().strip()
+            if value:
+                return value
+            time.sleep(0.02)  # the creating process is still writing it
+        raise RuntimeError(f"{path} is empty")
+    value = uuid.uuid4().hex
+    with os.fdopen(fd, "w") as fh:
+        fh.write(value)
+    return value
+
+
 class DockerService:
     """Wrapper around the Docker SDK client."""
 
@@ -192,11 +220,127 @@ class DockerService:
             logger.error("Failed to get volume path for %s: %s", volume_name, exc)
             return None
 
+    def volume_exists(self, volume_name: str) -> bool:
+        """True if a volume named *volume_name* exists.
+
+        Raises RuntimeError when Docker is unreachable or the answer is unknown:
+        callers use this to refuse overwriting, so "unknown" must not read as
+        "does not exist".
+        """
+        if not self.client:
+            raise RuntimeError("Docker is not available")
+        import docker
+
+        try:
+            self.client.volumes.get(volume_name)
+            return True
+        except docker.errors.NotFound:
+            return False
+        except Exception as exc:
+            raise RuntimeError(f"Could not check whether volume {volume_name} exists: {exc}")
+
+    def create_volume(self, volume_name: str, labels: dict[str, str] | None = None) -> dict[str, str]:
+        """Create a new named volume and return its labels as Docker reports them.
+
+        Docker's create call returns an existing volume of the same name
+        without error, so existence is checked first. That check and the
+        create are not atomic: callers compare the returned labels with the
+        ones they asked for to be sure the volume is the one they created.
+        """
+        if self.volume_exists(volume_name):
+            raise RuntimeError(f"volume {volume_name} already exists")
+        self.client.volumes.create(name=volume_name, labels=labels or {})
+        actual = self.client.volumes.get(volume_name).attrs.get("Labels") or {}
+        logger.info("Created volume %s", volume_name)
+        return dict(actual)
+
+    def remove_volume_if_labelled(self, volume_name: str, key: str, value: str) -> bool:
+        """Remove *volume_name* only if it carries label *key*=*value*.
+
+        Used to clean up after a killed restore: the label marks the volumes
+        that restore created, so nothing else is ever removed.
+        """
+        if not self.client:
+            return False
+        import docker
+
+        try:
+            vol = self.client.volumes.get(volume_name)
+        except docker.errors.NotFound:
+            return False
+        if (vol.attrs.get("Labels") or {}).get(key) != value:
+            return False
+        vol.remove(force=True)
+        logger.info("Removed incomplete volume %s", volume_name)
+        return True
+
     # ------------------------------------------------------------------
     # Volume export / import (works from inside a container)
     # ------------------------------------------------------------------
 
     HELPER_IMAGE = "alpine:3.20"
+    # Every helper container is labelled as a DVBM helper, with this
+    # installation's id and the run that owns it ("backup-<record id>" or
+    # "restore-<task id>"). Cleanup after a killed run removes only helpers
+    # with all three matching: never another run's, and never one belonging to
+    # another DVBM instance using the same Docker daemon.
+    HELPER_LABEL = "dvbm.helper"
+    INSTANCE_LABEL = "dvbm.instance"
+    OWNER_LABEL = "dvbm.helper-task"
+    _instance_id: str | None = None
+
+    def instance_id(self) -> str:
+        """This installation's id: random, created once, kept in settings."""
+        if DockerService._instance_id is None:
+            DockerService._instance_id = _load_or_create_instance_id()
+        return DockerService._instance_id
+
+    def _helper_labels(self, owner: str | None) -> dict[str, str]:
+        return {
+            self.HELPER_LABEL: "1",
+            self.INSTANCE_LABEL: self.instance_id(),
+            self.OWNER_LABEL: owner or "",
+        }
+
+    def remove_helpers_using(self, volume_names, owner: str) -> list[str]:
+        """Force-remove this instance's helpers owned by *owner* that mount any of *volume_names*.
+
+        Used before a killed or failed run is reported, so no orphaned helper
+        is still writing to (or holding) the volumes. Returns removed ids.
+        """
+        names = set(volume_names or [])
+        if not self.client or not names or not owner:
+            return []
+        removed: list[str] = []
+        try:
+            helpers = self.client.containers.list(
+                all=True,
+                filters={"label": [
+                    f"{self.HELPER_LABEL}=1",
+                    f"{self.INSTANCE_LABEL}={self.instance_id()}",
+                    f"{self.OWNER_LABEL}={owner}",
+                ]},
+            )
+        except Exception as exc:
+            logger.error("Could not list helper containers: %s", exc)
+            return removed
+        for c in helpers:
+            labels = c.labels or {}
+            # Checked again here rather than trusting the daemon's filter.
+            if (labels.get(self.HELPER_LABEL) != "1"
+                    or labels.get(self.INSTANCE_LABEL) != self.instance_id()
+                    or labels.get(self.OWNER_LABEL) != owner):
+                continue
+            mounts = c.attrs.get("Mounts", []) or []
+            if not any(m.get("Type") == "volume" and m.get("Name") in names for m in mounts):
+                continue
+            try:
+                c.remove(force=True)
+                removed.append(c.short_id)
+                logger.warning("Removed orphaned helper container %s (%s)", c.short_id, owner)
+            except Exception as exc:
+                logger.error("Could not remove helper container %s: %s", c.short_id, exc)
+        return removed
 
     def _ensure_helper_image(self) -> None:
         """Pull the helper image if it isn't already present."""
@@ -208,7 +352,7 @@ class DockerService:
             logger.info("Pulling helper image %s ...", self.HELPER_IMAGE)
             self.client.images.pull(*self.HELPER_IMAGE.split(":"))
 
-    def export_volume(self, volume_name: str, dest_dir: str) -> str | None:
+    def export_volume(self, volume_name: str, dest_dir: str, owner: str | None = None) -> str | None:
         """Export a named Docker volume to *dest_dir*/<volume_name>.tar.
 
         Spins up a temporary ``alpine`` container that mounts the volume
@@ -244,6 +388,7 @@ class DockerService:
             # Create (don't start) a disposable container with the volume mounted
             container = self.client.containers.create(
                 self.HELPER_IMAGE,
+                labels=self._helper_labels(owner),
                 command="true",
                 volumes={volume_name: {"bind": "/volume_data", "mode": "ro"}},
             )
@@ -277,6 +422,7 @@ class DockerService:
         volume_name: str,
         source_tar: str,
         root: tuple[int, int, int] | None = None,
+        owner: str | None = None,
     ) -> bool:
         """Replace a named Docker volume's contents with *source_tar*.
 
@@ -300,6 +446,7 @@ class DockerService:
             # Clear existing volume data with a disposable container
             self.client.containers.run(
                 self.HELPER_IMAGE,
+                labels=self._helper_labels(owner),
                 command=["sh", "-c", "rm -rf /volume_data/* /volume_data/.[!.]* 2>/dev/null; true"],
                 volumes={volume_name: {"bind": "/volume_data", "mode": "rw"}},
                 remove=True,
@@ -310,6 +457,7 @@ class DockerService:
             # mount is active for put_archive (same pattern as export_volume).
             container = self.client.containers.create(
                 self.HELPER_IMAGE,
+                labels=self._helper_labels(owner),
                 command="true",
                 volumes={volume_name: {"bind": "/volume_data", "mode": "rw"}},
             )
@@ -323,6 +471,7 @@ class DockerService:
                 uid, gid, mode = (int(v) for v in root)
                 self.client.containers.run(
                     self.HELPER_IMAGE,
+                    labels=self._helper_labels(owner),
                     command=["sh", "-c", f"chown {uid}:{gid} /volume_data && chmod {mode:o} /volume_data"],
                     volumes={volume_name: {"bind": "/volume_data", "mode": "rw"}},
                     remove=True,
@@ -331,6 +480,7 @@ class DockerService:
             # Verify data was written by checking the volume
             verify = self.client.containers.run(
                 self.HELPER_IMAGE,
+                labels=self._helper_labels(owner),
                 command=["sh", "-c", "ls -A /volume_data | head -5"],
                 volumes={volume_name: {"bind": "/volume_data", "mode": "ro"}},
                 remove=True,

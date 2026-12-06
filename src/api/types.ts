@@ -121,6 +121,10 @@ export interface BackupJob {
   status: "active" | "running" | "queued" | "error" | "idle";
   last_run: string | null;
   next_run: string | null;
+  /** Set when a restore left this job's volumes incomplete; scheduled backups
+   * and retention are paused until acknowledged. */
+  attention_reason?: string | null;
+  attention_since?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -244,6 +248,41 @@ export interface DashboardStats {
 // Generic message response
 export interface MessageResponse {
   message: string;
+}
+
+// Restores
+export type RestoreTarget = "original" | "new";
+
+export interface RestoreRequest {
+  target: RestoreTarget;
+  /** Volume in the backup -> new volume name. Required for target "new". */
+  volume_map?: Record<string, string>;
+}
+
+export interface RestoreResponse extends MessageResponse {
+  restore_id: number;
+  target: RestoreTarget;
+  volume_map: Record<string, string>;
+}
+
+export interface RestoreTask {
+  id: number;
+  /** null once the backup record has been deleted. */
+  backup_id: number | null;
+  job_name: string;
+  target: RestoreTarget;
+  volume_map: Record<string, string>;
+  status: "queued" | "running" | "success" | "warning" | "error";
+  stage: string | null;
+  message: string | null;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface DownloadTicket {
+  url: string;
+  expires_in: number;
 }
 
 export interface TestResponse {

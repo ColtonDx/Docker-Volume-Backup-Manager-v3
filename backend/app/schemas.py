@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, field_validator, model_validator
 
@@ -251,6 +251,10 @@ class BackupJobOut(BaseModel):
     status: str = "idle"  # filled dynamically
     last_run: str | None = None
     next_run: str | None = None
+    # Set when a restore left this job's volumes incomplete; scheduled backups
+    # and retention are paused until POST /jobs/{id}/acknowledge-attention.
+    attention_reason: str | None = None
+    attention_since: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -305,6 +309,69 @@ class BackupRecordOut(BaseModel):
             except (json.JSONDecodeError, TypeError):
                 d["volumes_backed_up"] = []
             return d
+        return data
+
+
+# ---- Restores ------------------------------------------------------------
+
+class RestoreRequest(BaseModel):
+    """Body of POST /backups/{id}/restore. Omitting it restores to the original volumes."""
+
+    # "original": overwrite the volumes the backup came from (stops their containers).
+    # "new": restore into new volumes named by volume_map; nothing existing is touched.
+    target: Literal["original", "new"] = "original"
+    # {volume in the archive: new volume name}; required for target "new".
+    volume_map: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def _no_map_for_original(self) -> "RestoreRequest":
+        # A map sent with target "original" (or no target) is almost certainly
+        # a client that meant "new": refuse rather than overwrite the originals.
+        if self.target == "original" and self.volume_map is not None:
+            raise ValueError(
+                'volume_map is only allowed with target "new"; '
+                'a restore to the original volumes takes no mapping'
+            )
+        return self
+
+
+class RestoreTaskOut(BaseModel):
+    id: int
+    backup_id: int | None = None
+    job_name: str = ""
+    target: str
+    volume_map: dict[str, str] = {}
+    status: str
+    stage: str | None = None
+    message: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+    class Config:
+        from_attributes = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_volume_map(cls, data: Any) -> Any:
+        if hasattr(data, "volume_map") and not isinstance(data, dict):
+            try:
+                vmap = json.loads(data.volume_map or "{}")
+            except (json.JSONDecodeError, TypeError):
+                vmap = {}
+            return {
+                "id": data.id,
+                "backup_id": data.backup_id,
+                "job_name": data.job_name or "",
+                "target": data.target,
+                "volume_map": vmap if isinstance(vmap, dict) else {},
+                "status": data.status,
+                "stage": data.stage,
+                "message": data.message,
+                "created_at": data.created_at,
+                "started_at": data.started_at,
+                "completed_at": data.completed_at,
+            }
         return data
 
 

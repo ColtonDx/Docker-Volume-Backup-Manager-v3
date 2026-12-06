@@ -19,6 +19,77 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+class ArchiveStream:
+    """A remote archive opened for reading, yielded in fixed-size chunks.
+
+    Holds at most one chunk in memory. The underlying connection is released
+    when iteration ends, fails, or :meth:`close` is called. If the size is
+    known and the bytes read do not match it, iteration raises rather than
+    ending quietly, so a truncated transfer is never passed off as complete.
+    """
+
+    CHUNK_SIZE = 1024 * 1024
+
+    def __init__(
+        self,
+        read,
+        size: int | None,
+        stack: contextlib.ExitStack,
+        finish=None,
+    ) -> None:
+        self._read = read
+        self.size = size
+        self._stack = stack
+        self._finish = finish
+        self._closed = False
+        self.bytes_read = 0
+        self.completed = False
+
+    def __iter__(self):
+        try:
+            while True:
+                chunk = self._read(self.CHUNK_SIZE)
+                if not chunk:
+                    break
+                self.bytes_read += len(chunk)
+                yield chunk
+            if self._finish is not None:
+                self._finish()
+            if self.size is not None and self.bytes_read != self.size:
+                raise RuntimeError(
+                    f"archive stream ended after {self.bytes_read} bytes, expected {self.size}"
+                )
+            self.completed = True
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stack.close()
+        except Exception as exc:
+            logger.warning("Error closing archive stream: %s", exc)
+
+    def __del__(self) -> None:  # a response that never started iterating
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @classmethod
+    def from_local_file(cls, path: str) -> "ArchiveStream":
+        stack = contextlib.ExitStack()
+        try:
+            fh = stack.enter_context(open(path, "rb"))
+            size = os.fstat(fh.fileno()).st_size
+        except BaseException:
+            stack.close()
+            raise
+        return cls(fh.read, size, stack)
+
+
 class StorageService:
     """Unified interface for backup storage backends."""
 
@@ -39,6 +110,21 @@ class StorageService:
         """Download a file from storage. Returns the local path."""
         handler = self._get_handler(backend_type)
         return handler["download"](config, remote_path, local_path)
+
+    def open_stream(
+        self, backend_type: str, config: dict[str, Any], remote_path: str
+    ) -> "ArchiveStream":
+        """Open a remote object for streaming without copying it locally.
+
+        The connection is made (and the object found) before this returns, so
+        a missing object or unreachable backend raises here rather than
+        partway through a response. Iterate the result for chunks; close it
+        when done.
+        """
+        handler = self._get_handler(backend_type)
+        if "stream" not in handler:
+            raise NotImplementedError(f"streaming not supported for {backend_type}")
+        return handler["stream"](config, remote_path)
 
     # ------------------------------------------------------------------
     # Delete
@@ -199,16 +285,29 @@ class StorageService:
             transport.close()
 
     @staticmethod
-    @contextlib.contextmanager
-    def _ftp_connect(config: dict):
-        """Context manager that yields a connected FTP/FTP_TLS client."""
+    def _ftp_open(config: dict, timeout: float | None = None):
+        """Return a connected, logged-in FTP/FTP_TLS client."""
         from ftplib import FTP, FTP_TLS
         ftp_class = FTP_TLS if config.get("use_tls", False) else FTP
         ftp = ftp_class()
-        ftp.connect(config["host"], config.get("port", 21))
-        ftp.login(config.get("username", ""), config.get("password", ""))
-        if config.get("use_tls"):
-            ftp.prot_p()
+        if timeout is None:
+            ftp.connect(config["host"], config.get("port", 21))
+        else:
+            ftp.connect(config["host"], config.get("port", 21), timeout=timeout)
+        try:
+            ftp.login(config.get("username", ""), config.get("password", ""))
+            if config.get("use_tls"):
+                ftp.prot_p()
+        except BaseException:
+            ftp.close()
+            raise
+        return ftp
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _ftp_connect(config: dict):
+        """Context manager that yields a connected FTP/FTP_TLS client."""
+        ftp = StorageService._ftp_open(config)
         try:
             yield ftp
         finally:
@@ -268,6 +367,10 @@ class StorageService:
         # the DB row while leaving the file on disk forever.
         os.remove(StorageService._localfs_resolve(remote_path))
         return True
+
+    @staticmethod
+    def _localfs_stream(config: dict, remote_path: str) -> ArchiveStream:
+        return ArchiveStream.from_local_file(StorageService._localfs_resolve(remote_path))
 
 
     @staticmethod
@@ -335,6 +438,18 @@ class StorageService:
         key = remote_path.replace(f"s3://{bucket}/", "")
         client.delete_object(Bucket=bucket, Key=key)
         return True
+
+    @staticmethod
+    def _s3_stream(config: dict, remote_path: str) -> ArchiveStream:
+        client = StorageService._s3_client(config)
+        bucket = config["bucket"]
+        key = remote_path.replace(f"s3://{bucket}/", "")
+        obj = client.get_object(Bucket=bucket, Key=key)
+        body = obj["Body"]
+        stack = contextlib.ExitStack()
+        stack.callback(body.close)
+        size = obj.get("ContentLength")
+        return ArchiveStream(body.read, int(size) if size is not None else None, stack)
 
     @staticmethod
     def _s3_size(config: dict, remote_path: str) -> int:
@@ -431,6 +546,63 @@ class StorageService:
             with StorageService._ftp_connect(config) as ftp:
                 ftp.delete(remote_path)
         return True
+
+    # Idle limit for a streamed download's sockets, so a stalled server cannot
+    # hold a request (and its worker thread) forever.
+    STREAM_SOCKET_TIMEOUT = 120
+
+    @staticmethod
+    def _ftp_stream(config: dict, remote_path: str) -> ArchiveStream:
+        import ssl
+
+        timeout = StorageService.STREAM_SOCKET_TIMEOUT
+        stack = contextlib.ExitStack()
+        try:
+            if config.get("use_sftp", False):
+                sftp = stack.enter_context(StorageService._sftp_connect(config))
+                sftp.get_channel().settimeout(timeout)
+                size = int(sftp.stat(remote_path).st_size)
+                fh = stack.enter_context(sftp.open(remote_path, "rb"))
+                return ArchiveStream(fh.read, size, stack)
+
+            ftp = StorageService._ftp_open(config, timeout=timeout)
+            state = {"complete": False}
+
+            def _close_control() -> None:
+                if state["complete"]:
+                    try:
+                        ftp.quit()
+                        return
+                    except Exception:
+                        pass
+                # Aborted transfer: the server is still busy with the RETR and
+                # would only answer QUIT after it (up to the socket timeout).
+                # Drop the connection instead.
+                ftp.close()
+
+            stack.callback(_close_control)
+            ftp.voidcmd("TYPE I")
+            try:
+                size = ftp.size(remote_path)
+            except Exception:
+                size = None
+            conn = ftp.transfercmd(f"RETR {remote_path}")
+            conn.settimeout(timeout)
+            stack.callback(conn.close)
+
+            def _finish() -> None:
+                # As ftplib.retrbinary does: shut TLS down cleanly before
+                # closing, or an FTPS server reports the transfer as failed.
+                if isinstance(conn, ssl.SSLSocket):
+                    conn.unwrap()
+                conn.close()
+                ftp.voidresp()
+                state["complete"] = True
+
+            return ArchiveStream(conn.recv, int(size) if size is not None else None, stack, _finish)
+        except BaseException:
+            stack.close()
+            raise
 
     @staticmethod
     def _ftp_size(config: dict, remote_path: str) -> int:
@@ -593,6 +765,44 @@ class StorageService:
         return True
 
     @staticmethod
+    def _rclone_stream(config: dict, remote_path: str) -> ArchiveStream:
+        import tempfile
+
+        from app.config import settings
+
+        # Also confirms the object exists before any response is started.
+        size = StorageService._rclone_size(config, remote_path)
+        cmd = [settings.RCLONE_BINARY, "cat", remote_path, "--config", settings.RCLONE_CONFIG]
+        cmd.extend(StorageService._rclone_extra_flags(config))
+
+        stack = contextlib.ExitStack()
+        try:
+            # stderr to a file, not a pipe: an unread pipe can fill and stall rclone.
+            errf = stack.enter_context(tempfile.TemporaryFile())
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf)
+        except BaseException:
+            stack.close()
+            raise
+
+        def _stop() -> None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+
+        stack.callback(_stop)
+
+        def _finish() -> None:
+            if proc.wait() != 0:
+                errf.seek(0)
+                raise RuntimeError(
+                    f"rclone cat failed: {errf.read().decode(errors='replace').strip()}"
+                )
+
+        return ArchiveStream(proc.stdout.read, size, stack, _finish)
+
+    @staticmethod
     def _rclone_size(config: dict, remote_path: str) -> int:
         from app.config import settings
 
@@ -663,6 +873,7 @@ _HANDLERS: dict[str, dict] = {
     "localfs": {
         "upload": StorageService._localfs_upload,
         "download": StorageService._localfs_download,
+        "stream": StorageService._localfs_stream,
         "delete": StorageService._localfs_delete,
         "size": StorageService._localfs_size,
         "test": StorageService._localfs_test,
@@ -671,6 +882,7 @@ _HANDLERS: dict[str, dict] = {
     "s3": {
         "upload": StorageService._s3_upload,
         "download": StorageService._s3_download,
+        "stream": StorageService._s3_stream,
         "delete": StorageService._s3_delete,
         "size": StorageService._s3_size,
         "test": StorageService._s3_test,
@@ -679,6 +891,7 @@ _HANDLERS: dict[str, dict] = {
     "ftp": {
         "upload": StorageService._ftp_upload,
         "download": StorageService._ftp_download,
+        "stream": StorageService._ftp_stream,
         "delete": StorageService._ftp_delete,
         "size": StorageService._ftp_size,
         "test": StorageService._ftp_test,
@@ -687,6 +900,7 @@ _HANDLERS: dict[str, dict] = {
     "rclone": {
         "upload": StorageService._rclone_upload,
         "download": StorageService._rclone_download,
+        "stream": StorageService._rclone_stream,
         "delete": StorageService._rclone_delete,
         "size": StorageService._rclone_size,
         "test": StorageService._rclone_test,

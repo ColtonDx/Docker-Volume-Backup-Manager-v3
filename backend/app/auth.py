@@ -130,7 +130,8 @@ def get_current_user(
             algorithms=[settings.JWT_ALGORITHM],
         )
         sub: str | None = payload.get("sub")
-        if sub is None:
+        # Scoped tokens (download tickets) are not session tokens.
+        if sub is None or "scope" in payload:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
         # Reject tokens whose version does not match the current server value
         # (missing claim on pre-upgrade tokens, or revoked via logout).
@@ -147,3 +148,90 @@ def get_current_user(
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+# ---------------------------------------------------------------------------
+# Download tickets
+# ---------------------------------------------------------------------------
+# A browser download is a plain navigation, which cannot carry the bearer
+# token. An authenticated client asks for a ticket first; the ticket is a JWT
+# scoped to one backup, valid for DOWNLOAD_TICKET_SECONDS, usable once, and
+# revoked with every other token on logout (it carries the token version).
+# Used tickets are remembered in memory, per process, like the token version
+# cache: correct for the default single-worker deployment. With several
+# uvicorn workers a ticket could be redeemed once per worker within its
+# 60 seconds.
+
+DOWNLOAD_TICKET_SECONDS = 60
+_DOWNLOAD_SCOPE = "backup-download"
+
+
+class _UsedTickets:
+    """Ticket ids already redeemed, kept until they would have expired anyway."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._used: dict[str, float] = {}
+
+    def redeem(self, jti: str, exp: float) -> bool:
+        """Mark *jti* used. False if it already was."""
+        now = datetime.now(timezone.utc).timestamp()
+        with self._lock:
+            for key in [k for k, e in self._used.items() if e < now]:
+                del self._used[key]
+            if jti in self._used:
+                return False
+            self._used[jti] = exp
+            return True
+
+    def is_used(self, jti: str) -> bool:
+        with self._lock:
+            return jti in self._used
+
+
+_used_tickets = _UsedTickets()
+
+
+def create_download_ticket(backup_id: int) -> str:
+    import secrets
+
+    expire = datetime.now(timezone.utc) + timedelta(seconds=DOWNLOAD_TICKET_SECONDS)
+    payload = {
+        "sub": "admin",
+        "scope": _DOWNLOAD_SCOPE,
+        "bid": int(backup_id),
+        "exp": expire,
+        "tv": token_version_store.get(),
+        "jti": secrets.token_urlsafe(16),
+    }
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+
+def peek_download_ticket(ticket: str, backup_id: int) -> tuple[str, float] | None:
+    """Check a ticket without using it up. Returns its (jti, exp) claim, or None.
+
+    The caller validates the request (record, storage, archive) and then calls
+    redeem_download_ticket_claim, so a request that fails those checks does
+    not burn the ticket.
+    """
+    try:
+        payload = jwt.decode(ticket, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    except jwt.PyJWTError:
+        return None
+    if payload.get("scope") != _DOWNLOAD_SCOPE or payload.get("bid") != int(backup_id):
+        return None
+    if payload.get("tv") != token_version_store.get():
+        return None
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti:
+        return None
+    claim = (jti, float(payload.get("exp", 0)))
+    if _used_tickets.is_used(jti):
+        return None
+    return claim
+
+
+def redeem_download_ticket_claim(claim: tuple[str, float]) -> bool:
+    """Use up a ticket checked by peek_download_ticket. False if already used."""
+    jti, exp = claim
+    return _used_tickets.redeem(jti, exp)

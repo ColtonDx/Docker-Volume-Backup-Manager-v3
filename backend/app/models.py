@@ -83,6 +83,12 @@ class BackupJob(Base):
     enabled = Column(Boolean, default=True)
     # Per-job timeout in seconds. NULL means use the JOB_TIMEOUT_SECONDS global default.
     timeout_seconds = Column(Integer, nullable=True)
+    # Set when a restore left this job's volumes incomplete. While set,
+    # scheduled backups and retention are paused for the job (so a backup of
+    # broken data cannot rotate out the good backups) until the user confirms
+    # it has been fixed. NULL for healthy jobs.
+    attention_reason = Column(Text, nullable=True)
+    attention_since = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -139,6 +145,69 @@ class BackupRecord(Base):
         if self.job is not None:
             return self.job.name
         return self.job_name or ""
+
+
+# ---------------------------------------------------------------------------
+# Restore Tasks
+# ---------------------------------------------------------------------------
+class RestoreTask(Base):
+    """One requested restore, from queued to its final result.
+
+    Shown in the job queue while queued or running, and kept afterwards as the
+    restore's history. A new table, so Base.metadata.create_all adds it to
+    existing databases without a migration.
+    """
+
+    __tablename__ = "restore_tasks"
+    __table_args__ = (
+        Index("ix_restore_tasks_status", "status"),
+        Index("ix_restore_tasks_created_at", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # NULL once the backup record is deleted: the task stays as history, and a
+    # reused record id can never be mistaken for the one restored.
+    backup_id = Column(
+        Integer, ForeignKey("backup_records.id", ondelete="SET NULL"), nullable=True
+    )
+    job_name = Column(String, nullable=True)
+    target = Column(String, nullable=False, default="original")  # original | new
+    # JSON object {volume in the archive: new volume name}; empty for "original".
+    volume_map = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="queued")  # queued | running | success | warning | error
+    # What the restore is doing right now, e.g. "Fetching archive".
+    stage = Column(String, nullable=True)
+    message = Column(Text, nullable=True)
+    # JSON list of container names a restore to the original volumes stopped,
+    # written before stopping them, so they can be restarted if the worker is
+    # killed (timeout) or the application restarts mid-restore.
+    containers_stopped = Column(Text, nullable=True)
+    # JSON list of the volumes this restore is about to write into, set just
+    # before the first import. Tells a killed restore's cleanup which volumes
+    # may be half-written and which orphaned helpers to remove.
+    volumes_touched = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+
+class BackupDeleteClaim(Base):
+    """Marks a backup record whose deletion is in progress.
+
+    Deleting a record (by hand or by retention) first inserts this row, in a
+    single statement that fails if a restore of the record is queued or
+    running; a restore is only queued by a single statement that fails if a
+    claim exists. SQLite serialises the two, across processes (retention also
+    runs in the backup worker), so a delete can never slip in between a
+    restore's checks and its start. Claims are cleared at startup.
+    """
+
+    __tablename__ = "backup_delete_claims"
+
+    backup_id = Column(
+        Integer, ForeignKey("backup_records.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at = Column(DateTime, default=_utcnow)
 
 
 # ---------------------------------------------------------------------------

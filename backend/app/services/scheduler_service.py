@@ -19,6 +19,36 @@ logger = logging.getLogger(__name__)
 _MISFIRE_GRACE_SECONDS = int(os.getenv("MISFIRE_GRACE_SECONDS", "3600"))
 
 
+def job_needs_attention(job_id: int) -> bool:
+    """True (and logged) if a scheduled backup of *job_id* must be skipped.
+
+    A restore that left the job's volumes incomplete sets attention_reason; a
+    scheduled backup then could save the broken data, so it waits until the
+    user confirms the job has been fixed.
+    """
+    from app.database import SessionLocal
+    from app.models import BackupJob, LogEntry
+
+    db = SessionLocal()
+    try:
+        job = db.get(BackupJob, job_id)
+        if job is None or not job.attention_reason:
+            return False
+        logger.warning("Scheduled backup of job %d skipped: job needs attention", job_id)
+        db.add(LogEntry(
+            level="warning", job_name=job.name,
+            message="Scheduled backup skipped: the job needs attention after an incomplete restore",
+            details=job.attention_reason,
+        ))
+        db.commit()
+        return True
+    except Exception as exc:
+        logger.error("Could not check job %d before its scheduled backup: %s", job_id, exc)
+        return False
+    finally:
+        db.close()
+
+
 class SchedulerService:
     """Manages the APScheduler instance that fires backup jobs on cron schedules."""
 
@@ -271,6 +301,8 @@ class SchedulerService:
         """Callback invoked by APScheduler to trigger a backup."""
         from app.services.backup_service import backup_service
 
+        if job_needs_attention(job_id):
+            return
         logger.info("Cron trigger: running backup job %d", job_id)
         backup_service.run_backup(job_id)
 

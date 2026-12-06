@@ -21,6 +21,12 @@ class RotationService:
         from app.database import SessionLocal
         from app.models import BackupJob, BackupRecord, RetentionPolicy, LogEntry
         from app.services.storage_service import storage_service
+        from app.services.backup_claims import (
+            REASON_RESTORING,
+            claim_failure_reason,
+            claim_for_delete,
+            release_claim,
+        )
 
         db = SessionLocal()
         removed = 0
@@ -34,6 +40,16 @@ class RotationService:
             jobs = db.query(BackupJob).filter(BackupJob.retention_id == policy_id).all()
 
             for job in jobs:
+                if job.attention_reason:
+                    # A restore left this job's volumes incomplete: backups
+                    # taken since may hold broken data, so the older good
+                    # ones must not be rotated out until the user confirms.
+                    logger.warning("Retention: skipping job %s, it needs attention", job.name)
+                    db.add(LogEntry(
+                        level="warning", job_name=job.name,
+                        message="Retention skipped: the job needs attention after an incomplete restore",
+                    ))
+                    continue
                 records = (
                     db.query(BackupRecord)
                     .filter(
@@ -73,6 +89,7 @@ class RotationService:
                         kept += 1
 
                 storage_errors = 0
+                skipped_restoring = 0
                 for reason, rec in to_delete:
                     # Try to delete from storage
                     # The record's own storage is where the archive was written;
@@ -86,6 +103,18 @@ class RotationService:
                             rec.id,
                         )
                         continue
+                    # A record being restored from is kept: the claim fails
+                    # while a restore of it is queued or running, and no
+                    # restore can be queued once it is held.
+                    rec_id = rec.id
+                    # Commits the session first, so deletions made earlier in
+                    # this loop are saved even if a later one is interrupted.
+                    if not claim_for_delete(db, rec_id):
+                        why = claim_failure_reason(db, rec_id)
+                        logger.info("Retention: keeping backup #%s, %s", rec_id, why)
+                        if why == REASON_RESTORING:
+                            skipped_restoring += 1
+                        continue
                     if rec.storage_path and storage:
                         try:
                             config = json.loads(storage.config_json or "{}")
@@ -93,6 +122,7 @@ class RotationService:
                         except Exception as exc:
                             logger.warning("Failed to delete remote file %s: %s", rec.storage_path, exc)
                             storage_errors += 1
+                            release_claim(db, rec_id)
                             # Keep the DB row: dropping it here would orphan the
                             # remote file with nothing left pointing at it.
                             continue
@@ -112,6 +142,8 @@ class RotationService:
                     if deleted_count:
                         reasons.append(f"{deleted_count} over limit (max {policy.max_backups})")
                     details = "; ".join(reasons)
+                    if skipped_restoring:
+                        details += f"; {skipped_restoring} kept while a restore from them runs"
                     if storage_errors:
                         details += (
                             f"; {storage_errors} storage delete(s) failed — "
