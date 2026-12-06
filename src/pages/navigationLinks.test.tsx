@@ -14,6 +14,8 @@ const api = vi.hoisted(() => ({
   restoreBackup: vi.fn(),
   deleteBackup: vi.fn(),
   importBackups: vi.fn(),
+  acknowledgeJobAttention: vi.fn(),
+  createDownloadTicket: vi.fn(),
 }));
 vi.mock("@/api", () => api);
 
