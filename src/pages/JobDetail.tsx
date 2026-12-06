@@ -1,4 +1,4 @@
-import { useParams, useNavigate } from "react-router-dom";
+import { Link, useParams, useNavigate } from "react-router-dom";
 import {
   ArrowLeft, Database, CheckCircle, AlertTriangle, Clock, Activity, HardDrive, Timer, Calendar, FileText, Pencil,
 } from "lucide-react";
@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { fetchJobStats } from "@/api";
 import { AttentionBanner } from "@/components/AttentionBanner";
+import { backupRestorePath } from "@/lib/links";
 
 function formatSize(bytes: number): string {
   if (bytes >= 1_099_511_627_776) return `${(bytes / 1_099_511_627_776).toFixed(1)} TB`;
@@ -182,8 +183,11 @@ export default function JobDetail() {
               {stats.recent_backups.length === 0 ? (
                 <div className="p-6 text-center text-muted-foreground">No backups recorded yet</div>
               ) : (
-                stats.recent_backups.map((record) => (
-                  <div key={record.id} className="flex items-center justify-between p-4 hover:bg-muted/50 transition-colors">
+                stats.recent_backups.map((record) => {
+                  const restorePath = backupRestorePath(record);
+                  const rowClass = "flex items-center justify-between p-4 hover:bg-muted/50 transition-colors";
+                  const rowContent = (
+                  <>
                     <div className="flex items-center gap-4">
                       <div className="h-9 w-9 rounded-lg bg-secondary flex items-center justify-center">
                         <Database className="h-4 w-4 text-muted-foreground" />
@@ -217,8 +221,23 @@ export default function JobDetail() {
                         {record.started_at ? new Date(record.started_at).toLocaleString() : "—"}
                       </span>
                     </div>
-                  </div>
-                ))
+                  </>
+                  );
+                  return restorePath ? (
+                    <Link
+                      key={record.id}
+                      to={restorePath}
+                      aria-label={`Open backup #${record.id} on the Restore page`}
+                      className={`${rowClass} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring`}
+                    >
+                      {rowContent}
+                    </Link>
+                  ) : (
+                    <div key={record.id} className={rowClass}>
+                      {rowContent}
+                    </div>
+                  );
+                })
               )}
             </div>
           </CardContent>
