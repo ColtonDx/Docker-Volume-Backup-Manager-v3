@@ -212,7 +212,7 @@ export default function Notifications() {
                 )}
                 <div className="space-y-2">
                   <Label>Events</Label>
-                  <div className="flex items-center gap-4">
+                  <div className="flex flex-wrap items-center gap-4">
                     {allEvents.map((ev) => (
                       <label key={ev} className="flex items-center gap-2 text-sm">
                         <Checkbox checked={form.events.includes(ev)} onCheckedChange={() => toggleEvent(ev)} />
@@ -242,18 +242,18 @@ export default function Notifications() {
             return (
               <Card key={ch.id} className="glass-panel border-border animate-fade-in">
                 <CardContent className="p-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-4">
-                      <div className="h-12 w-12 rounded-lg bg-primary/10 flex items-center justify-center">
+                  <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+                    <div className="flex items-center gap-4 min-w-0">
+                      <div className="h-12 w-12 shrink-0 rounded-lg bg-primary/10 flex items-center justify-center">
                         <Icon className="h-6 w-6 text-primary" />
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <h3 className="font-medium">{ch.name}</h3>
                         <p className="text-sm text-muted-foreground font-mono truncate max-w-xs">{ch.type}</p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-6">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {ch.events.map((event) => {
                           const ev = eventLabels[event];
                           return ev ? (
@@ -265,27 +265,29 @@ export default function Notifications() {
                         <span className="text-xs">Last: </span>
                         {ch.last_triggered_at ? new Date(ch.last_triggered_at).toLocaleDateString() : "Never"}
                       </div>
-                      <div className="flex items-center gap-2">
-                        <Switch checked={ch.enabled} onCheckedChange={(enabled) => toggleMut.mutate({ id: ch.id, enabled })} />
-                        <span className="text-sm text-muted-foreground w-16">{ch.enabled ? "Enabled" : "Disabled"}</span>
+                      <div className="flex items-center gap-6">
+                        <div className="flex items-center gap-2">
+                          <Switch checked={ch.enabled} onCheckedChange={(enabled) => toggleMut.mutate({ id: ch.id, enabled })} />
+                          <span className="text-sm text-muted-foreground w-16">{ch.enabled ? "Enabled" : "Disabled"}</span>
+                        </div>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label="Channel actions"><MoreVertical className="h-4 w-4" /></Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="bg-popover border-border">
+                            <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => testMut.mutate(ch.id)}>
+                              <TestTube className="h-4 w-4" /> Send Test
+                            </DropdownMenuItem>
+                            <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => openEdit(ch)}>
+                              <Edit className="h-4 w-4" /> Edit
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator className="bg-border" />
+                            <DropdownMenuItem className="gap-2 cursor-pointer text-destructive focus:text-destructive" onClick={() => setDeleteId(ch.id)}>
+                              <Trash2 className="h-4 w-4" /> Delete
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       </div>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="h-8 w-8"><MoreVertical className="h-4 w-4" /></Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="bg-popover border-border">
-                          <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => testMut.mutate(ch.id)}>
-                            <TestTube className="h-4 w-4" /> Send Test
-                          </DropdownMenuItem>
-                          <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => openEdit(ch)}>
-                            <Edit className="h-4 w-4" /> Edit
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator className="bg-border" />
-                          <DropdownMenuItem className="gap-2 cursor-pointer text-destructive focus:text-destructive" onClick={() => setDeleteId(ch.id)}>
-                            <Trash2 className="h-4 w-4" /> Delete
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
                     </div>
                   </div>
                 </CardContent>

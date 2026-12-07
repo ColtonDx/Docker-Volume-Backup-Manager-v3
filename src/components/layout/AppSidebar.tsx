@@ -31,6 +31,7 @@ import {
   SidebarMenuItem,
   SidebarHeader,
   SidebarFooter,
+  useSidebar,
 } from "@/components/ui/sidebar";
 
 const mainNavItems = [
@@ -61,6 +62,11 @@ export function AppSidebar() {
     queryFn: fetchReportIssueUrl,
     staleTime: Infinity,
   });
+  // On phones and tablets the sidebar is an overlay: close it once a page is picked.
+  const { isMobile, setOpenMobile } = useSidebar();
+  const closeOverlay = () => {
+    if (isMobile) setOpenMobile(false);
+  };
   const instanceName = (settingsData?.settings as Record<string, unknown>)?.instance_name as string || "Docker Volume Backup Manager";
   
   return (
@@ -87,7 +93,8 @@ export function AppSidebar() {
                 <SidebarMenuItem key={item.title}>
                   <SidebarMenuButton asChild>
                     <NavLink 
-                      to={item.url} 
+                      to={item.url}
+                      onClick={closeOverlay}
                       end={item.url === "/"}
                       className="flex items-center gap-3 rounded-lg px-3 py-2 text-muted-foreground transition-all hover:bg-muted hover:text-foreground"
                       activeClassName="bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
@@ -113,6 +120,7 @@ export function AppSidebar() {
                   <SidebarMenuButton asChild>
                     <NavLink 
                       to={item.url}
+                      onClick={closeOverlay}
                       className="flex items-center gap-3 rounded-lg px-3 py-2 text-muted-foreground transition-all hover:bg-muted hover:text-foreground"
                       activeClassName="bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
                     >
@@ -137,6 +145,7 @@ export function AppSidebar() {
                   <SidebarMenuButton asChild>
                     <NavLink 
                       to={item.url}
+                      onClick={closeOverlay}
                       className="flex items-center gap-3 rounded-lg px-3 py-2 text-muted-foreground transition-all hover:bg-muted hover:text-foreground"
                       activeClassName="bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
                     >
@@ -160,7 +169,7 @@ export function AppSidebar() {
               <button
                 key={opt.value}
                 onClick={() => setInterval(opt.value)}
-                className={`px-1.5 py-0.5 text-[10px] rounded transition-colors ${
+                className={`px-1.5 py-0.5 text-[10px] rounded transition-colors touch:px-2 touch:py-1.5 ${
                   interval === opt.value
                     ? 'bg-primary/15 text-primary font-semibold'
                     : 'text-muted-foreground hover:text-foreground hover:bg-muted'
@@ -178,8 +187,9 @@ export function AppSidebar() {
           </div>
           <button
             onClick={logout}
-            className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+            className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors touch:-m-2 touch:p-2"
             title="Sign out"
+            aria-label="Sign out"
           >
             <LogOut className="h-3.5 w-3.5" />
           </button>

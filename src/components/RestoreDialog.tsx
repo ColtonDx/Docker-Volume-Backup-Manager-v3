@@ -123,7 +123,8 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
             )}
             {rows.map((row, i) => (
               <div key={i} className="space-y-1">
-                <div className="flex items-center gap-2">
+                {/* On phones the new name goes on its own line under the source volume. */}
+                <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
                   {!unlisted && (
                     <Checkbox
                       checked={row.include}
@@ -142,10 +143,10 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
                           target: e.target.value.trim() ? defaultNewName(e.target.value.trim()) : "",
                         })
                       }
-                      className="bg-background border-border font-mono text-sm"
+                      className="bg-background border-border font-mono text-sm max-sm:w-auto max-sm:min-w-0 max-sm:flex-1"
                     />
                   ) : (
-                    <span className="font-mono text-sm min-w-0 truncate" title={row.source}>{row.source}</span>
+                    <span className="font-mono text-sm min-w-0 truncate max-sm:flex-1" title={row.source}>{row.source}</span>
                   )}
                   <span className="text-muted-foreground">→</span>
                   <Input
@@ -153,7 +154,7 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
                     value={row.target}
                     disabled={!row.include}
                     onChange={(e) => updateRow(i, { target: e.target.value })}
-                    className="bg-background border-border font-mono text-sm"
+                    className="bg-background border-border font-mono text-sm max-sm:basis-full"
                   />
                 </div>
                 {errors[i] && <p className="text-xs text-destructive">{errors[i]}</p>}

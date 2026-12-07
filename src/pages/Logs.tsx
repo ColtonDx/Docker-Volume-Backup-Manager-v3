@@ -71,7 +71,7 @@ export default function Logs() {
             </div>
             <div className="flex gap-2">
               <Select value={filter} onValueChange={setFilter}>
-                <SelectTrigger className="w-[140px] bg-background border-border">
+                <SelectTrigger className="flex-1 sm:flex-none sm:w-[140px] bg-background border-border">
                   <Filter className="h-4 w-4 mr-2" />
                   <SelectValue placeholder="Filter" />
                 </SelectTrigger>
@@ -106,7 +106,7 @@ export default function Logs() {
                         <Icon className={cn("h-4 w-4", config.color)} />
                       </div>
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-3 mb-1">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1">
                           <span className="text-muted-foreground text-xs">{new Date(log.created_at).toLocaleString()}</span>
                           <span className={cn("px-2 py-0.5 rounded text-xs font-medium uppercase", config.bg, config.color)}>
                             {log.level}
@@ -117,9 +117,9 @@ export default function Logs() {
                             </span>
                           )}
                         </div>
-                        <p className="text-foreground">{log.message}</p>
+                        <p className="text-foreground [overflow-wrap:anywhere]">{log.message}</p>
                         {log.details && (
-                          <p className="text-xs text-muted-foreground mt-1">{log.details}</p>
+                          <p className="text-xs text-muted-foreground mt-1 [overflow-wrap:anywhere]">{log.details}</p>
                         )}
                       </div>
                     </div>

@@ -40,31 +40,41 @@ export function RestoreQueue() {
           <div className="p-6 text-center text-muted-foreground text-sm">No restores yet.</div>
         ) : (
           <Table>
-            <TableHeader>
+            {/* On phones each restore is stacked as a compact block instead of a row of columns. */}
+            <TableHeader className="max-sm:hidden">
               <TableRow className="border-border hover:bg-transparent">
-                <TableHead className="text-muted-foreground">Backup</TableHead>
+                <TableHead className="text-muted-foreground hidden md:table-cell">Backup</TableHead>
                 <TableHead className="text-muted-foreground">Job</TableHead>
-                <TableHead className="text-muted-foreground">Restore to</TableHead>
+                <TableHead className="text-muted-foreground hidden md:table-cell">Restore to</TableHead>
                 <TableHead className="text-muted-foreground">Status</TableHead>
                 <TableHead className="text-muted-foreground">Progress / result</TableHead>
-                <TableHead className="text-muted-foreground">Started</TableHead>
-                <TableHead className="text-muted-foreground">Finished</TableHead>
+                <TableHead className="text-muted-foreground hidden xl:table-cell">Started</TableHead>
+                <TableHead className="text-muted-foreground hidden xl:table-cell">Finished</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {rows.map((r) => (
-                <TableRow key={r.id} className="border-border" data-testid={`restore-row-${r.id}`}>
-                  <TableCell className="font-mono text-sm">{r.backup_id !== null ? `#${r.backup_id}` : "—"}</TableCell>
-                  <TableCell className="font-medium">{r.job_name || "—"}</TableCell>
-                  <TableCell className="text-sm font-mono break-all">{describeRestoreTarget(r)}</TableCell>
-                  <TableCell>
+                <TableRow key={r.id} className="border-border max-sm:flex max-sm:flex-wrap max-sm:items-start" data-testid={`restore-row-${r.id}`}>
+                  <TableCell className="font-mono text-sm hidden md:table-cell">{r.backup_id !== null ? `#${r.backup_id}` : "—"}</TableCell>
+                  <TableCell className="font-medium max-sm:block max-sm:min-w-0 max-sm:flex-1 max-sm:pb-1">
+                    {r.job_name || "—"}
+                    {/* Columns hidden on narrow screens are summarised in the visible cells. */}
+                    <p className="md:hidden mt-1 text-xs font-normal font-mono text-muted-foreground [overflow-wrap:anywhere]">
+                      {r.backup_id !== null ? `#${r.backup_id}` : "—"} → {describeRestoreTarget(r)}
+                    </p>
+                  </TableCell>
+                  <TableCell className="text-sm font-mono break-all hidden md:table-cell">{describeRestoreTarget(r)}</TableCell>
+                  <TableCell className="max-sm:block max-sm:pb-1">
                     <StatusBadge status={r.status} />
                   </TableCell>
-                  <TableCell className="text-sm text-muted-foreground max-w-[22rem]">
-                    {r.status === "queued" || r.status === "running" ? r.stage || "—" : r.message || "—"}
+                  <TableCell className="text-sm text-muted-foreground max-w-[22rem] [overflow-wrap:anywhere] max-sm:block max-sm:max-w-none max-sm:basis-full max-sm:pt-0">
+                    <span>{r.status === "queued" || r.status === "running" ? r.stage || "—" : r.message || "—"}</span>
+                    <p className="xl:hidden mt-1 text-xs">
+                      {formatDate(r.started_at)} – {formatDate(r.completed_at)}
+                    </p>
                   </TableCell>
-                  <TableCell className="text-sm text-muted-foreground">{formatDate(r.started_at)}</TableCell>
-                  <TableCell className="text-sm text-muted-foreground">{formatDate(r.completed_at)}</TableCell>
+                  <TableCell className="text-sm text-muted-foreground hidden xl:table-cell">{formatDate(r.started_at)}</TableCell>
+                  <TableCell className="text-sm text-muted-foreground hidden xl:table-cell">{formatDate(r.completed_at)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

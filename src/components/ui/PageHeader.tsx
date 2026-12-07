@@ -8,14 +8,14 @@ interface PageHeaderProps {
 
 export function PageHeader({ title, description, action }: PageHeaderProps) {
   return (
-    <div className="flex items-start justify-between mb-6 animate-fade-in">
-      <div>
+    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3 mb-6 animate-fade-in">
+      <div className="min-w-0">
         <h1 className="text-2xl font-semibold text-foreground">{title}</h1>
         {description && (
           <p className="text-muted-foreground mt-1">{description}</p>
         )}
       </div>
-      {action && <div>{action}</div>}
+      {action && <div className="max-w-full">{action}</div>}
     </div>
   );
 }

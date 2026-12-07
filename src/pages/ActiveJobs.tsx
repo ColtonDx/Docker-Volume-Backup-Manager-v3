@@ -46,10 +46,10 @@ export default function ActiveJobs() {
               <TableHeader>
                 <TableRow className="border-border hover:bg-transparent">
                   <TableHead className="text-muted-foreground">Job Name</TableHead>
-                  <TableHead className="text-muted-foreground">Storage</TableHead>
-                  <TableHead className="text-muted-foreground">Schedule</TableHead>
+                  <TableHead className="text-muted-foreground hidden md:table-cell">Storage</TableHead>
+                  <TableHead className="text-muted-foreground hidden md:table-cell">Schedule</TableHead>
                   <TableHead className="text-muted-foreground">Status</TableHead>
-                  <TableHead className="text-muted-foreground">Started</TableHead>
+                  <TableHead className="text-muted-foreground hidden sm:table-cell">Started</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -59,15 +59,23 @@ export default function ActiveJobs() {
                     className="border-border hover:bg-muted/30 cursor-pointer"
                     onClick={() => navigate(`/jobs/${job.id}`)}
                   >
-                    <TableCell className="font-medium">{job.name}</TableCell>
-                    <TableCell className="text-sm text-muted-foreground">{job.storage?.name || "—"}</TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
+                    <TableCell className="font-medium">
+                      {job.name}
+                      <p className="md:hidden mt-1 text-xs font-normal text-muted-foreground">
+                        {job.storage?.name || "—"} · {job.schedule ? job.schedule.name : "Manual"}
+                      </p>
+                    </TableCell>
+                    <TableCell className="text-sm text-muted-foreground hidden md:table-cell">{job.storage?.name || "—"}</TableCell>
+                    <TableCell className="text-sm text-muted-foreground hidden md:table-cell">
                       {job.schedule ? job.schedule.name : "Manual"}
                     </TableCell>
                     <TableCell>
                       <StatusBadge status={job.status as "running" | "queued"} />
+                      <p className="sm:hidden mt-1 text-xs text-muted-foreground">
+                        {job.last_run ? new Date(job.last_run).toLocaleString() : "—"}
+                      </p>
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
+                    <TableCell className="text-sm text-muted-foreground hidden sm:table-cell">
                       {job.last_run ? new Date(job.last_run).toLocaleString() : "—"}
                     </TableCell>
                   </TableRow>
