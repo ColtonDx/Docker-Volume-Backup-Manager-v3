@@ -89,7 +89,7 @@ export default function JobDetail() {
         title={job.name}
         description={`${job.label} — ${job.containers?.length ?? 0} container(s) matched`}
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" className="gap-2" onClick={() => navigate(`/jobs?edit=${job.id}`)}>
               <Pencil className="h-4 w-4" /> Edit Job
             </Button>
@@ -185,21 +185,21 @@ export default function JobDetail() {
               ) : (
                 stats.recent_backups.map((record) => {
                   const restorePath = backupRestorePath(record);
-                  const rowClass = "flex items-center justify-between p-4 hover:bg-muted/50 transition-colors";
+                  const rowClass = "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 p-4 hover:bg-muted/50 transition-colors";
                   const rowContent = (
                   <>
-                    <div className="flex items-center gap-4">
-                      <div className="h-9 w-9 rounded-lg bg-secondary flex items-center justify-center">
+                    <div className="flex flex-1 basis-48 items-center gap-4 min-w-0">
+                      <div className="h-9 w-9 shrink-0 rounded-lg bg-secondary flex items-center justify-center">
                         <Database className="h-4 w-4 text-muted-foreground" />
                       </div>
-                      <div>
-                        <p className="font-medium text-sm">
+                      <div className="min-w-0">
+                        <p className="font-medium text-sm [overflow-wrap:anywhere]">
                           {record.volumes_backed_up?.length
                             ? record.volumes_backed_up.join(", ")
                             : record.storage_path || "Backup"
                           }
                         </p>
-                        <p className="text-xs text-muted-foreground">
+                        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                           {record.containers_stopped?.length
                             ? `Containers: ${record.containers_stopped.join(", ")}`
                             : "—"
@@ -207,12 +207,12 @@ export default function JobDetail() {
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-4">
-                      <span className="text-sm text-muted-foreground font-mono">
+                    <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 ml-auto">
+                      <span className="text-sm text-muted-foreground font-mono whitespace-nowrap">
                         {record.size_bytes ? formatSize(record.size_bytes) : "—"}
                       </span>
                       {record.duration_seconds != null && (
-                        <span className="text-sm text-muted-foreground font-mono">
+                        <span className="text-sm text-muted-foreground font-mono whitespace-nowrap">
                           {formatDuration(record.duration_seconds)}
                         </span>
                       )}
@@ -258,7 +258,7 @@ export default function JobDetail() {
               ) : (
                 stats.logs.map((log) => (
                   <div key={log.id} className="p-3 hover:bg-muted/50 transition-colors">
-                    <div className="flex items-center justify-between mb-1">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 mb-1">
                       <span className={`text-xs font-semibold uppercase ${logLevelStyles[log.level] ?? "text-muted-foreground"}`}>
                         {log.level}
                       </span>
@@ -266,7 +266,7 @@ export default function JobDetail() {
                         {new Date(log.created_at).toLocaleString()}
                       </span>
                     </div>
-                    <p className="text-sm">{log.message}</p>
+                    <p className="text-sm [overflow-wrap:anywhere]">{log.message}</p>
                     {log.details && (
                       <p className="text-xs text-muted-foreground mt-1 font-mono whitespace-pre-wrap break-all">{log.details}</p>
                     )}

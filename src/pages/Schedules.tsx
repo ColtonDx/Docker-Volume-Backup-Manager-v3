@@ -195,7 +195,7 @@ export default function Schedules() {
                   </div>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button variant="ghost" size="icon" className="h-8 w-8"><MoreVertical className="h-4 w-4" /></Button>
+                      <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label="Schedule actions"><MoreVertical className="h-4 w-4" /></Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="bg-popover border-border">
                       <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => openEdit(schedule)}>

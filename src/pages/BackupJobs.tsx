@@ -339,7 +339,7 @@ export default function BackupJobs() {
             <DialogTrigger asChild>
               <Button className="gap-2" onClick={openCreate}><Plus className="h-4 w-4" />New Backup Job</Button>
             </DialogTrigger>
-            <DialogContent className="sm:max-w-lg">
+            <DialogContent className="sm:max-w-lg sm:max-h-none sm:overflow-visible">
               <DialogHeader>
                 <DialogTitle>{editingJob ? "Edit Backup Job" : "Create Backup Job"}</DialogTitle>
                 <DialogDescription>Containers with the matching Docker label will be stopped during backup.</DialogDescription>
@@ -416,9 +416,9 @@ export default function BackupJobs() {
 
       {/* Bulk action toolbar */}
       {selectionCount > 0 && (
-        <div className="mb-4 flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-4 py-2.5 animate-fade-in">
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 px-4 py-2.5 animate-fade-in">
           <span className="text-sm font-medium text-foreground mr-1">{selectionCount} selected</span>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={clearSelection}>
+          <Button variant="ghost" size="icon" className="h-7 w-7 touch:h-10 touch:w-10" aria-label="Clear selection" onClick={clearSelection}>
             <X className="h-3.5 w-3.5" />
           </Button>
           <div className="mx-2 h-4 w-px bg-border" />
@@ -486,12 +486,12 @@ export default function BackupJobs() {
                     />
                   </TableHead>
                   <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("name")}>Job Name <SortIcon col="name" /></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("label")}>Docker Label <SortIcon col="label" /></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("containers")}>Matched Containers <SortIcon col="containers" /></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("storage")}>Storage <SortIcon col="storage" /></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("schedule")}>Schedule <SortIcon col="schedule" /></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("status")}>Status <SortIcon col="status" /></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("last_run")}>Last Run <SortIcon col="last_run" /></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden xl:table-cell" onClick={() => toggleSort("label")}>Docker Label <SortIcon col="label" /></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden xl:table-cell" onClick={() => toggleSort("containers")}>Matched Containers <SortIcon col="containers" /></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden xl:table-cell" onClick={() => toggleSort("storage")}>Storage <SortIcon col="storage" /></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden md:table-cell" onClick={() => toggleSort("schedule")}>Schedule <SortIcon col="schedule" /></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden md:table-cell" onClick={() => toggleSort("status")}>Status <SortIcon col="status" /></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden xl:table-cell" onClick={() => toggleSort("last_run")}>Last Run <SortIcon col="last_run" /></TableHead>
                   <TableHead className="text-muted-foreground text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -511,27 +511,40 @@ export default function BackupJobs() {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-3">
-                        <div className="h-8 w-8 rounded-lg bg-secondary flex items-center justify-center">
+                        <div className="h-8 w-8 shrink-0 rounded-lg bg-secondary hidden sm:flex items-center justify-center">
                           <Database className="h-4 w-4 text-muted-foreground" />
                         </div>
-                        <span className="font-medium">{job.name}</span>
+                        <div className="min-w-0">
+                          <span className="font-medium">{job.name}</span>
+                          {/* Columns hidden on narrow screens are summarised under the job name. */}
+                          <div className="xl:hidden mt-1 space-y-0.5 text-xs text-muted-foreground">
+                            <p className="font-mono [overflow-wrap:anywhere]">{job.label}</p>
+                            <p className="md:hidden flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <StatusBadge status={job.status} />
+                              <span>{job.schedule ? `${job.schedule.name} (${job.schedule.cron})` : "Manual"}</span>
+                            </p>
+                            <p>
+                              {job.storage?.name || "—"} · {job.last_run ? new Date(job.last_run).toLocaleString() : "Never"}
+                            </p>
+                          </div>
+                        </div>
                       </div>
                     </TableCell>
-                    <TableCell className="font-mono text-sm text-muted-foreground">{job.label}</TableCell>
-                    <TableCell className="text-sm text-muted-foreground max-w-48 truncate">
+                    <TableCell className="font-mono text-sm text-muted-foreground hidden xl:table-cell max-[1439px]:[overflow-wrap:anywhere]">{job.label}</TableCell>
+                    <TableCell className="text-sm text-muted-foreground max-w-48 truncate hidden xl:table-cell">
                       {job.containers.length > 0 ? job.containers.join(", ") : "—"}
                     </TableCell>
-                    <TableCell>{job.storage?.name || "—"}</TableCell>
-                    <TableCell className="text-sm">{job.schedule ? `${job.schedule.name} (${job.schedule.cron})` : "Manual"}</TableCell>
-                    <TableCell><StatusBadge status={job.status} /></TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
+                    <TableCell className="hidden xl:table-cell">{job.storage?.name || "—"}</TableCell>
+                    <TableCell className="text-sm hidden md:table-cell">{job.schedule ? `${job.schedule.name} (${job.schedule.cron})` : "Manual"}</TableCell>
+                    <TableCell className="hidden md:table-cell"><StatusBadge status={job.status} /></TableCell>
+                    <TableCell className="text-sm text-muted-foreground hidden xl:table-cell">
                       {job.last_run ? new Date(job.last_run).toLocaleString() : "Never"}
                     </TableCell>
                     <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
-                      <div className="flex items-center justify-end gap-1.5">
+                      <div className="grid grid-cols-2 justify-items-end gap-1 sm:flex sm:items-center sm:justify-end sm:gap-1.5">
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => { if (confirmRunDespiteAttention([job])) runMutation.mutate({ id: job.id, force: Boolean(job.attention_reason) }); }} disabled={runMutation.isPending}>
+                            <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label="Run Now" onClick={() => { if (confirmRunDespiteAttention([job])) runMutation.mutate({ id: job.id, force: Boolean(job.attention_reason) }); }} disabled={runMutation.isPending}>
                               <Play className="h-4 w-4" />
                             </Button>
                           </TooltipTrigger>
@@ -539,7 +552,7 @@ export default function BackupJobs() {
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => job.enabled ? pauseMutation.mutate(job.id) : resumeMutation.mutate(job.id)}>
+                            <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label={job.enabled ? "Pause Job" : "Resume Job"} onClick={() => job.enabled ? pauseMutation.mutate(job.id) : resumeMutation.mutate(job.id)}>
                               {job.enabled ? <Pause className="h-4 w-4" /> : <PlayCircle className="h-4 w-4" />}
                             </Button>
                           </TooltipTrigger>
@@ -547,7 +560,7 @@ export default function BackupJobs() {
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(job)}>
+                            <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label="Edit Job" onClick={() => openEdit(job)}>
                               <Edit className="h-4 w-4" />
                             </Button>
                           </TooltipTrigger>
@@ -555,7 +568,7 @@ export default function BackupJobs() {
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={() => setDeleteId(job.id)}>
+                            <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10 text-destructive hover:text-destructive" aria-label="Delete Job" onClick={() => setDeleteId(job.id)}>
                               <Trash2 className="h-4 w-4" />
                             </Button>
                           </TooltipTrigger>
@@ -612,7 +625,7 @@ export default function BackupJobs() {
 
       {/* Bulk edit dialog */}
       <Dialog open={bulkEditOpen} onOpenChange={setBulkEditOpen}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="sm:max-w-lg sm:max-h-none sm:overflow-visible">
           <DialogHeader>
             <DialogTitle>Edit {selectionCount} Job{selectionCount !== 1 ? "s" : ""}</DialogTitle>
             <DialogDescription>

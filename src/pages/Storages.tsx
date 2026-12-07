@@ -236,23 +236,23 @@ export default function Storages() {
             return (
               <Card key={storage.id} className="glass-panel border-border animate-fade-in hover:border-primary/30 transition-colors">
                 <CardHeader className="pb-3">
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className="h-12 w-12 rounded-lg bg-primary/10 flex items-center justify-center">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="h-12 w-12 shrink-0 rounded-lg bg-primary/10 flex items-center justify-center">
                         <Icon className="h-6 w-6 text-primary" />
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <CardTitle className="text-base">{storage.name}</CardTitle>
                         <p className="text-sm text-muted-foreground">{typeLabels[storage.type] || storage.type}</p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2">
                       <span className="text-xs px-2 py-0.5 rounded bg-secondary text-muted-foreground font-mono">
                         {typeLabels[storage.type] || storage.type}
                       </span>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="h-8 w-8"><MoreVertical className="h-4 w-4" /></Button>
+                          <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label="Storage actions"><MoreVertical className="h-4 w-4" /></Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="bg-popover border-border">
                           <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => testMut.mutate(storage.id)}>
@@ -273,7 +273,7 @@ export default function Storages() {
                 <CardContent className="space-y-4">
                   <div className="text-sm">
                     <span className="text-muted-foreground">Path/Bucket: </span>
-                    <span className="font-mono text-xs">{primaryPath(storage)}</span>
+                    <span className="font-mono text-xs [overflow-wrap:anywhere]">{primaryPath(storage)}</span>
                   </div>
                   <div className="text-sm text-muted-foreground">
                     Created {new Date(storage.created_at).toLocaleDateString()}

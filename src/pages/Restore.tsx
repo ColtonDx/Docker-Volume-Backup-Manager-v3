@@ -293,7 +293,7 @@ export default function Restore() {
       />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-        <Card className="glass-panel border-border animate-fade-in">
+        <Card className="glass-panel border-border animate-fade-in min-w-0">
           <CardContent className="pt-6">
             <div className="flex items-center gap-4">
               <div className="h-12 w-12 rounded-lg bg-primary/10 flex items-center justify-center">
@@ -306,7 +306,7 @@ export default function Restore() {
             </div>
           </CardContent>
         </Card>
-        <Card className="glass-panel border-border animate-fade-in">
+        <Card className="glass-panel border-border animate-fade-in min-w-0">
           <CardContent className="pt-6">
             <div className="flex items-center gap-4">
               <div className="h-12 w-12 rounded-lg bg-success/10 flex items-center justify-center">
@@ -319,13 +319,13 @@ export default function Restore() {
             </div>
           </CardContent>
         </Card>
-        <Card className="glass-panel border-border animate-fade-in">
+        <Card className="glass-panel border-border animate-fade-in min-w-0">
           <CardContent className="pt-6">
             <div className="flex items-center gap-4">
-              <div className="h-12 w-12 rounded-lg bg-warning/10 flex items-center justify-center">
+              <div className="h-12 w-12 shrink-0 rounded-lg bg-warning/10 flex items-center justify-center">
                 <Clock className="h-6 w-6 text-warning" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <p className="text-2xl font-semibold">
                   {backups.length > 0 ? formatDate(backups[0]?.started_at) : "—"}
                 </p>
@@ -359,8 +359,8 @@ export default function Restore() {
         <CardHeader className="border-b border-border">
           <div className="space-y-4">
             {/* Row 1: Search + refresh */}
-            <div className="flex flex-col sm:flex-row gap-4">
-              <div className="relative flex-1">
+            <div className="flex gap-2 sm:gap-4">
+              <div className="relative flex-1 min-w-0">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
                   placeholder="Search by job name or path..."
@@ -410,13 +410,15 @@ export default function Restore() {
                   </SelectContent>
                 </Select>
               </div>
-              <div className="space-y-1">
-                <Label className="text-xs text-muted-foreground">From</Label>
-                <Input type="date" className="bg-background border-border w-[160px]" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs text-muted-foreground">To</Label>
-                <Input type="date" className="bg-background border-border w-[160px]" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+              <div className="flex gap-3">
+                <div className="space-y-1 flex-1 min-w-0 sm:flex-none">
+                  <Label className="text-xs text-muted-foreground">From</Label>
+                  <Input type="date" className="bg-background border-border w-full min-w-0 sm:w-[160px]" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+                </div>
+                <div className="space-y-1 flex-1 min-w-0 sm:flex-none">
+                  <Label className="text-xs text-muted-foreground">To</Label>
+                  <Input type="date" className="bg-background border-border w-full min-w-0 sm:w-[160px]" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+                </div>
               </div>
             </div>
           </div>
@@ -434,13 +436,13 @@ export default function Restore() {
             <Table>
               <TableHeader>
                 <TableRow className="border-border hover:bg-transparent">
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("id")}><div className="flex items-center">ID<SortIcon col="id" /></div></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden md:table-cell" onClick={() => toggleSort("id")}><div className="flex items-center">ID<SortIcon col="id" /></div></TableHead>
                   <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("job_name")}><div className="flex items-center">Job<SortIcon col="job_name" /></div></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("status")}><div className="flex items-center">Status<SortIcon col="status" /></div></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("size_bytes")}><div className="flex items-center">Size<SortIcon col="size_bytes" /></div></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("duration_seconds")}><div className="flex items-center">Duration<SortIcon col="duration_seconds" /></div></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("volumes")}><div className="flex items-center">Volumes<SortIcon col="volumes" /></div></TableHead>
-                  <TableHead className="text-muted-foreground cursor-pointer select-none" onClick={() => toggleSort("started_at")}><div className="flex items-center">Date<SortIcon col="started_at" /></div></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden md:table-cell" onClick={() => toggleSort("status")}><div className="flex items-center">Status<SortIcon col="status" /></div></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden md:table-cell" onClick={() => toggleSort("size_bytes")}><div className="flex items-center">Size<SortIcon col="size_bytes" /></div></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden xl:table-cell" onClick={() => toggleSort("duration_seconds")}><div className="flex items-center">Duration<SortIcon col="duration_seconds" /></div></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden xl:table-cell" onClick={() => toggleSort("volumes")}><div className="flex items-center">Volumes<SortIcon col="volumes" /></div></TableHead>
+                  <TableHead className="text-muted-foreground cursor-pointer select-none hidden md:table-cell" onClick={() => toggleSort("started_at")}><div className="flex items-center">Date<SortIcon col="started_at" /></div></TableHead>
                   <TableHead className="text-muted-foreground text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -456,33 +458,49 @@ export default function Restore() {
                     }`}
                     {...(backup.id === focusBackupId ? { tabIndex: -1, "aria-current": "true" as const } : {})}
                   >
-                    <TableCell className="font-mono text-sm">#{backup.id}</TableCell>
+                    <TableCell className="font-mono text-sm hidden md:table-cell">#{backup.id}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-3">
-                        <div className="h-8 w-8 rounded-lg bg-secondary flex items-center justify-center">
+                        <div className="h-8 w-8 shrink-0 rounded-lg bg-secondary hidden sm:flex items-center justify-center">
                           <Database className="h-4 w-4 text-muted-foreground" />
                         </div>
-                        <span className="font-medium whitespace-nowrap">{backup.job_name || "Unknown job"}</span>
-                        {backup.job_id === null && (
-                          <span className="text-xs text-muted-foreground">(job deleted)</span>
-                        )}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-3">
+                            <span className="font-medium whitespace-nowrap">{backup.job_name || "Unknown job"}</span>
+                            {backup.job_id === null && (
+                              <span className="text-xs text-muted-foreground">(job deleted)</span>
+                            )}
+                          </div>
+                          {/* Columns hidden on narrow screens are summarised under the job name. */}
+                          <div className="md:hidden mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                            <span className="font-mono">#{backup.id}</span>
+                            <StatusBadge status={backup.status} />
+                            <span className="font-mono">{formatSize(backup.size_bytes)}</span>
+                            <span>{formatDate(backup.started_at)}</span>
+                          </div>
+                          <p className="xl:hidden mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                            {backup.volumes_backed_up.length > 0
+                              ? backup.volumes_backed_up.join(", ")
+                              : "—"}
+                          </p>
+                        </div>
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="hidden md:table-cell">
                       <StatusBadge status={backup.status} />
                     </TableCell>
-                    <TableCell className="font-mono text-sm">{formatSize(backup.size_bytes)}</TableCell>
-                    <TableCell className="text-sm">{formatDuration(backup.duration_seconds)}</TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
+                    <TableCell className="font-mono text-sm hidden md:table-cell">{formatSize(backup.size_bytes)}</TableCell>
+                    <TableCell className="text-sm hidden xl:table-cell">{formatDuration(backup.duration_seconds)}</TableCell>
+                    <TableCell className="text-sm text-muted-foreground hidden xl:table-cell [overflow-wrap:anywhere]">
                       {backup.volumes_backed_up.length > 0
                         ? backup.volumes_backed_up.join(", ")
                         : "—"}
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
+                    <TableCell className="text-sm text-muted-foreground hidden md:table-cell">
                       {formatDate(backup.started_at)}
                     </TableCell>
                     <TableCell className="text-right">
-                      <div className="flex items-center justify-end gap-2">
+                      <div className="flex flex-wrap items-center justify-end gap-2">
                         {!isRestorable(backup) && (
                           <span
                             id={`backup-reason-${backup.id}`}
@@ -493,27 +511,31 @@ export default function Restore() {
                             <span className="sr-only">: {WARNING_NOT_RESTORABLE_REASON.toLowerCase()}</span>
                           </span>
                         )}
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="gap-1.5 border-border"
-                          disabled={restoreMutation.isPending || !isRestorable(backup)}
-                          aria-describedby={isRestorable(backup) ? undefined : `backup-reason-${backup.id}`}
-                          onClick={() => setRestoreTarget(backup)}
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          Restore
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="gap-1.5 border-destructive text-destructive hover:bg-destructive hover:text-destructive-foreground"
-                          disabled={deleteMutation.isPending}
-                          onClick={() => setDeleteId(backup.id)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Delete
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="gap-1.5 border-border h-10 w-10 p-0 xl:h-9 xl:w-auto xl:px-3"
+                            title="Restore"
+                            disabled={restoreMutation.isPending || !isRestorable(backup)}
+                            aria-describedby={isRestorable(backup) ? undefined : `backup-reason-${backup.id}`}
+                            onClick={() => setRestoreTarget(backup)}
+                          >
+                            <RotateCcw className="h-4 w-4 xl:h-3.5 xl:w-3.5" />
+                            <span className="sr-only xl:not-sr-only">Restore</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="gap-1.5 border-destructive text-destructive hover:bg-destructive hover:text-destructive-foreground h-10 w-10 p-0 xl:h-9 xl:w-auto xl:px-3"
+                            title="Delete"
+                            disabled={deleteMutation.isPending}
+                            onClick={() => setDeleteId(backup.id)}
+                          >
+                            <Trash2 className="h-4 w-4 xl:h-3.5 xl:w-3.5" />
+                            <span className="sr-only xl:not-sr-only">Delete</span>
+                          </Button>
+                        </div>
                       </div>
                     </TableCell>
                   </TableRow>

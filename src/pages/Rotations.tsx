@@ -89,7 +89,7 @@ export default function Rotations() {
               <div className="space-y-4 py-2">
                 <div className="space-y-2"><Label>Name</Label><Input className="bg-background border-border" value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} /></div>
                 <div className="space-y-2"><Label>Description</Label><Input className="bg-background border-border" value={form.description} onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))} /></div>
-                <div className="grid grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="space-y-2"><Label>Retention (days)</Label><Input type="number" min={1} className="bg-background border-border" value={form.retention_days} onChange={(e) => setForm((p) => ({ ...p, retention_days: Number(e.target.value) }))} /></div>
                   <div className="space-y-2"><Label>Min Backups</Label><Input type="number" min={0} className="bg-background border-border" value={form.min_backups} onChange={(e) => setForm((p) => ({ ...p, min_backups: Number(e.target.value) }))} /></div>
                   <div className="space-y-2"><Label>Max Backups</Label><Input type="number" min={0} className="bg-background border-border" placeholder="0 = unlimited" value={form.max_backups || ""} onChange={(e) => setForm((p) => ({ ...p, max_backups: Number(e.target.value) }))} /></div>
@@ -152,8 +152,8 @@ export default function Rotations() {
                 <TableRow className="border-border hover:bg-transparent">
                   <TableHead className="text-muted-foreground">Policy Name</TableHead>
                   <TableHead className="text-muted-foreground">Retention</TableHead>
-                  <TableHead className="text-muted-foreground">Min / Max Backups</TableHead>
-                  <TableHead className="text-muted-foreground">Jobs</TableHead>
+                  <TableHead className="text-muted-foreground hidden sm:table-cell">Min / Max Backups</TableHead>
+                  <TableHead className="text-muted-foreground hidden sm:table-cell">Jobs</TableHead>
                   <TableHead className="text-muted-foreground text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -164,15 +164,18 @@ export default function Rotations() {
                       <div>
                         <p className="font-medium">{policy.name}</p>
                         <p className="text-xs text-muted-foreground">{policy.description || "—"}</p>
+                        <p className="sm:hidden mt-1 text-xs text-muted-foreground">
+                          Min / max {policy.min_backups} / {policy.max_backups || "∞"} · {policy.job_count} job{policy.job_count !== 1 ? "s" : ""}
+                        </p>
                       </div>
                     </TableCell>
                     <TableCell className="font-mono text-sm">{policy.retention_days} days</TableCell>
-                    <TableCell className="text-sm">{policy.min_backups} / {policy.max_backups || "∞"}</TableCell>
-                    <TableCell>{policy.job_count}</TableCell>
+                    <TableCell className="text-sm hidden sm:table-cell">{policy.min_backups} / {policy.max_backups || "∞"}</TableCell>
+                    <TableCell className="hidden sm:table-cell">{policy.job_count}</TableCell>
                     <TableCell className="text-right">
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="h-8 w-8"><MoreVertical className="h-4 w-4" /></Button>
+                          <Button variant="ghost" size="icon" className="h-8 w-8 touch:h-10 touch:w-10" aria-label="Policy actions"><MoreVertical className="h-4 w-4" /></Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="bg-popover border-border">
                           <DropdownMenuItem className="gap-2 cursor-pointer" onClick={() => cleanupMut.mutate(policy.id)}>

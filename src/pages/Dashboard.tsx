@@ -111,12 +111,12 @@ export default function Dashboard() {
                 <div className="p-6 text-center text-muted-foreground">No recent backups</div>
               ) : (
                 stats.recent_jobs.map((job) => (
-                  <div key={job.id} className="flex items-center justify-between p-4 hover:bg-muted/50 transition-colors">
-                    <div className="flex items-center gap-4">
-                      <div className="h-9 w-9 rounded-lg bg-secondary flex items-center justify-center">
+                  <div key={job.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 p-4 hover:bg-muted/50 transition-colors">
+                    <div className="flex flex-1 basis-48 items-center gap-4 min-w-0">
+                      <div className="h-9 w-9 shrink-0 rounded-lg bg-secondary flex items-center justify-center">
                         <Database className="h-4 w-4 text-muted-foreground" />
                       </div>
-                      <div>
+                      <div className="min-w-0">
                         <p className="font-medium text-sm">
                           {job.job_id != null ? (
                             <Link
@@ -132,13 +132,13 @@ export default function Dashboard() {
                             </>
                           )}
                         </p>
-                        <p className="text-xs text-muted-foreground">
+                        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                           {job.volumes_backed_up?.join(", ") || "—"}
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-4">
-                      <span className="text-sm text-muted-foreground font-mono">
+                    <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 ml-auto">
+                      <span className="text-sm text-muted-foreground font-mono whitespace-nowrap">
                         {job.size_bytes ? formatSize(job.size_bytes) : "—"}
                       </span>
                       <StatusBadge status={job.status} />
@@ -167,7 +167,7 @@ export default function Dashboard() {
               ) : (
                 stats.upcoming_schedules.map((schedule) => (
                   <div key={schedule.id} className="p-4 hover:bg-muted/50 transition-colors">
-                    <div className="flex items-center justify-between mb-1">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 mb-1">
                       <p className="font-medium text-sm">{schedule.name}</p>
                       <span className="text-xs text-muted-foreground">
                         {schedule.next_run
