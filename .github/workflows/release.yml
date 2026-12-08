@@ -116,7 +116,10 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: dvbm:smoke
-          cache-from: type=gha
+          # Build every layer fresh so apt-get upgrade picks up current Debian
+          # security updates; the push step below reuses these new layers.
+          no-cache: true
+          pull: true
           cache-to: type=gha,mode=max
 
       - name: Smoke test
