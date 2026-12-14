@@ -1,5 +1,5 @@
 # ── Stage 1: Build frontend ──────────────────────────────────────────────────
-FROM node:22-alpine AS frontend-build
+FROM node:22.24.0-alpine AS frontend-build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -10,16 +10,16 @@ COPY src/ src/
 RUN npm run build
 
 # ── Stage 2: Python backend ─────────────────────────────────────────────────
-FROM python:3.12-slim
+FROM python:3.12.16-slim
 
 # Install rclone (pinned release, verified against its published SHA256) and
 # libsqlcipher-dev (required for sqlcipher3 at-rest encryption).
 # Note: libsqlcipher-dev is NOT purged — its .so is needed at runtime.
 # RCLONE_VERSION is unset for the in-build smoke test because rclone reads it as an env var (--version).
 # Checksums come from https://github.com/rclone/rclone/releases/download/v${RCLONE_VERSION}/SHA256SUMS
-ARG RCLONE_VERSION=1.76.0
-ARG RCLONE_SHA256_AMD64=b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
-ARG RCLONE_SHA256_ARM64=ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78
+ARG RCLONE_VERSION=1.76.1
+ARG RCLONE_SHA256_AMD64=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+ARG RCLONE_SHA256_ARM64=3eef4b7ed3f71f9d8c37ab63939caafb35f61441819bb91c53b4ce5c1181c698
 RUN set -eux; \
     apt-get update; \
     apt-get upgrade -y --no-install-recommends; \
