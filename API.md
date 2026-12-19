@@ -336,8 +336,14 @@ Create a storage backend.
 | `sftp` | `host`, `user` | `password`, `key_path`, `port` (default 22), `path` |
 | `rclone` | `remote` | `path`, `flags` |
 
+A `localfs` `path` must be `/local-backups` or a directory under it, and must
+not be, contain or sit inside the staging directory (`BACKUP_TEMP_DIR`,
+`/backups` by default), whose archives are deleted after every run. A backup to
+a storage whose path breaks this rule (one saved by an earlier version) fails.
+
 **Response `201`:** `StorageBackend`  
-**Response `409`:** Name already in use
+**Response `409`:** Name already in use  
+**Response `422`:** `localfs` path outside `/local-backups`, or overlapping the staging directory
 
 ---
 
@@ -347,7 +353,8 @@ Update a storage backend. All fields optional.
 
 **Response `200`:** `StorageBackend`  
 **Response `404`:** Not found  
-**Response `409`:** Name conflict
+**Response `409`:** Name conflict  
+**Response `422`:** `type` or `config` given and the result is a `localfs` path that is not allowed (as for `POST`)
 
 ---
 
@@ -529,7 +536,9 @@ background; follow it with `GET /restores/{restore_id}`.
 **Response `404`:** Not found  
 **Response `409`:** Target `original` only: the backup's job was deleted and
 the record has no stored container label, so the containers to stop cannot be
-determined safely. Any target: the storage backend the archive was written to
+determined safely; or the record has no volume list (it was found by an import
+scan), so the volumes to overwrite cannot be determined safely (restore it with
+`"target": "new"` instead). Any target: the storage backend the archive was written to
 has been deleted, or the backup is being deleted. Target `new`: a volume with
 one of the new names already exists  
 **Response `422`:** Invalid `target`; `volume_map` sent without `"target": "new"`
@@ -539,9 +548,12 @@ trimming spaces)
 **Response `503`:** Target `new`: Docker could not be asked whether the volume exists
 
 A restore to the original volumes stops the containers matching the job's label
-(or, once the job is deleted, the label stored on the record) plus any running
-containers the backup itself stopped (`containers_stopped`), and restarts them
-afterwards. A restore to new volumes creates them (labelled
+(or, once the job is deleted, the label stored on the record), any running
+containers the backup itself stopped (`containers_stopped`), and any other
+running container that mounts one of the record's volumes, labelled or not; it
+restarts exactly those afterwards. If Docker returns an error while these are
+looked up, the restore ends as `error` before any container is stopped or any
+volume written. A restore to new volumes creates them (labelled
 `dvbm.restored-from-backup=<backup id>` and `dvbm.restore-task=<restore id>`),
 imports into them, and removes any it created if the restore fails. Only volumes
 carrying that restore's own `dvbm.restore-task` label are ever removed; any it
@@ -675,7 +687,9 @@ its storage backend no longer exists (`storage_missing: true`).
 
 ### `POST /backups/import?job_id={job_id}`
 
-Scan a job's storage backend for existing `.tar.gz` archive files and import them as backup records. Skips archives already tracked in the database.
+Scan a job's storage backend for the job's existing archives and import them as backup records. Only files named exactly as the job writes them, `<job name>_<YYYYMMDD_HHMMSS>.tar.gz`, are taken, so job `app` never imports `app_db_…` archives (and its retention never deletes them). Skips archives already tracked in the database.
+
+Imported records have no volume list (`volumes_backed_up` is `[]`), so they can be restored only with `"target": "new"`; a restore over the original volumes is refused with `409`.
 
 **Query params:**
 
@@ -924,6 +938,8 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
   }
 }
 ```
+
+**Response `400`:** the file is invalid and nothing is imported. This includes a local filesystem storage whose path is outside `/local-backups` or overlaps the staging directory (the same rule as `POST /storages`).
 
 ---
 

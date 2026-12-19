@@ -15,7 +15,6 @@ from unittest.mock import patch
 
 import pytest
 
-from .harness import WORKLOAD_IMAGE
 from .test_backup_restore import LABEL_KEY, run_backup, run_restore
 
 pytestmark = pytest.mark.integration
@@ -447,21 +446,22 @@ def test_killed_worker_record_is_found_after_job_delete(
     assert env.container_status(container) == "running"
 
 
-def test_imported_backup_without_a_volume_list_still_restores(
+def test_imported_backup_without_a_volume_list_is_not_restored_over_volumes(
     env, make_storage, make_job, localfs_config, db
 ):
-    """Records from archive discovery have no volume list and must still restore.
+    """Records from archive discovery have no volume list: no original restore.
 
     POST /api/backups/import creates records with volumes_backed_up="[]" because
-    it only sees a filename. The restore scoping must treat that as "no list to
-    check against" rather than "no volumes are permitted".
+    it only sees a filename. Restoring one over the original volumes would let
+    the archive alone decide which volumes are wiped, so the restore is refused
+    before any container is stopped or any volume written. (Restoring such a
+    record into new volumes, with the volumes named by the user, still works.)
     """
     from app.models import BackupRecord
 
     job_name = f"imported-{env.run_id}"
-    original = {"data.txt": "from an imported archive"}
-    vol = env.create_volume("imported-vol", original)
-    env.create_workload(
+    vol = env.create_volume("imported-vol", {"data.txt": "from an imported archive"})
+    container = env.create_workload(
         "imported-app", volumes={vol: "/data"}, labels={LABEL_KEY: job_name}
     )
     storage = make_storage(f"imp-store-{env.run_id}", "localfs", localfs_config)
@@ -490,16 +490,11 @@ def test_imported_backup_without_a_volume_list_still_restores(
     db.commit()
     imported_id = imported.id
 
-    env.client.containers.run(
-        WORKLOAD_IMAGE,
-        command=["sh", "-c", "rm -rf /data/* 2>/dev/null; true"],
-        volumes={vol: {"bind": "/data", "mode": "rw"}},
-        remove=True,
-    )
-    assert env.read_volume(vol) == {}
+    changed = {"data.txt": "changed since the backup"}
+    env.write_volume(vol, changed)
+    assert env.read_volume(vol) == changed
 
     run_restore(imported_id)
 
-    assert env.read_volume(vol) == original, (
-        "an imported backup record could not be restored"
-    )
+    assert env.read_volume(vol) == changed, "a record without a volume list overwrote a volume"
+    assert env.container_status(container) == "running"

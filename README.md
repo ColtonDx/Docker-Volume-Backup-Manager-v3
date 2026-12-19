@@ -205,7 +205,7 @@ volumes:
 |---|---|---|
 | `/var/run/docker.sock` | Yes | Lets the app start, stop, and inspect Docker containers. |
 | `/data` | Yes | Stores the SQLite database and auto-generated TLS certificates. Use a named volume to persist this. |
-| `/backups` | Yes | Temporary staging directory used while building archives. Files here are deleted after each upload. Does not need to persist. |
+| `/backups` | Yes | Temporary staging directory used while building archives. Files here are deleted after each upload. Does not need to persist. Never point a local filesystem storage here. |
 | `/local-backups` (or any path) | Optional | If you use the local filesystem storage backend, bind-mount a host directory here and set the storage path to match. |
 | `~/.config/rclone` | Optional | Mount an existing rclone config instead of pasting it into the UI. |
 
@@ -334,7 +334,9 @@ The scheduler uses the timezone set in Settings. If you change the timezone, the
 Stores archives in a directory on disk inside the container. To make backups survive container restarts, bind-mount a host directory to the path you configure (e.g. `/local-backups`).
 
 Configuration fields:
-- **Path** -- absolute path inside the container where archives are written.
+- **Path** -- absolute path inside the container where archives are written. It must be `/local-backups` or a directory under it, and must not be, contain or sit inside the staging directory (`BACKUP_TEMP_DIR`, `/backups` by default): archives there are deleted after every run. Such a path is rejected when the storage is saved, and a backup to it fails.
+
+> **Upgrading with a local storage under `/backups`?** Earlier versions accepted it, but every archive written there was deleted straight after the backup. Backups to it now fail: bind-mount a host directory at `/local-backups`, change the storage path to it, and move any archives you still have there.
 
 #### Amazon S3 / S3-compatible
 
@@ -477,12 +479,13 @@ The Restore page lists all recorded successful backups. Clicking Restore on a ba
 
 - **Original volume(s)**: overwrite the volumes the backup came from. This:
   1. Downloads the archive from the storage backend to the staging directory.
-  2. Stops the containers associated with the job.
+  2. Stops the containers associated with the job, plus any other running container that mounts one of the backup's volumes, labelled or not. If Docker cannot say which containers use the volumes, the restore fails here, before anything is stopped or written.
   3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
   4. Restarts the containers.
   5. Deletes the local copy of the archive.
 
   If any volume import fails, the restore is marked as a warning and the other volumes are still imported. The containers are restarted regardless of partial failures. This is a one-way operation with no built-in rollback.
+  Only the volumes recorded on the backup are restored. Backups registered by an import scan (`POST /api/backups/import`) have no recorded volume list, so they cannot be restored over the original volumes; restore them into new volumes (naming the volumes to take from the archive) or download them.
 - **New volume(s)**: restore into new Docker volumes, one per volume in the backup (by default `<volume>-restored-<date>`; untick a volume to leave it out). The names must be valid Docker volume names and must not exist yet: an existing volume is never overwritten this way. No containers are stopped. New volumes whose import fails are removed again. Use this to inspect a backup or to recover single files without touching the running application.
 - **Download**: save the archive (`.tar.gz`, one folder per volume) to your computer. It is streamed from the storage backend exactly as stored; DVBM does not encrypt archives, so it can be opened with `tar -xzf`.
 
@@ -555,7 +558,9 @@ The scheduler uses the timezone set in Settings. If you change the timezone, the
 Stores archives in a directory on disk inside the container. To make backups survive container restarts, bind-mount a host directory to the path you configure (e.g. `/local-backups`).
 
 Configuration fields:
-- **Path** -- absolute path inside the container where archives are written.
+- **Path** -- absolute path inside the container where archives are written. It must be `/local-backups` or a directory under it, and must not be, contain or sit inside the staging directory (`BACKUP_TEMP_DIR`, `/backups` by default): archives there are deleted after every run. Such a path is rejected when the storage is saved, and a backup to it fails.
+
+> **Upgrading with a local storage under `/backups`?** Earlier versions accepted it, but every archive written there was deleted straight after the backup. Backups to it now fail: bind-mount a host directory at `/local-backups`, change the storage path to it, and move any archives you still have there.
 
 #### Amazon S3 / S3-compatible
 
@@ -697,7 +702,7 @@ Each job also has an optional `timeout_seconds` field. If the job runs longer th
 The Restore page lists all recorded successful backups. Selecting a backup and clicking Restore:
 
 1. Downloads the archive from the storage backend to the staging directory.
-2. Stops the containers associated with the job.
+2. Stops the containers associated with the job, plus any other running container that mounts one of the backup's volumes. If Docker cannot say which containers use the volumes, the restore fails before anything is stopped or written.
 3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
 4. Restarts the containers.
 5. Deletes the local copy of the archive.
@@ -798,7 +803,7 @@ All API routes require a `Bearer` token in the `Authorization` header. Get a tok
 | `GET` | `/api/restores` | List restores (queued, running and finished). Supports `?active=true`, `?backup_id=`, `?limit=`. |
 | `GET` | `/api/restores/{id}` | Get one restore's status, stage and result. |
 | `DELETE` | `/api/backups/{id}` | Delete a backup record (and its file from storage, if found). |
-| `POST` | `/api/backups/import` | Register an existing archive file as a backup record without running a restore. |
+| `POST` | `/api/backups/import` | Register a job's existing archives (named `<job name>_<YYYYMMDD_HHMMSS>.tar.gz`) as backup records without running a restore. |
 
 ### Notifications
 
@@ -1068,8 +1073,9 @@ Keep the app on a trusted network and behind authentication regardless.
   mismatch only if the key later changes — either interception, or a
   legitimately rebuilt server, in which case remove that line from
   `<data volume>/known_hosts`.
-- **Local filesystem storage paths are confined** to `/local-backups` and
-  `/backups`, so a storage backend cannot be pointed at `/etc`.
+- **Local filesystem storage paths are confined** to `/local-backups`, so a
+  storage backend cannot be pointed at `/etc`, nor at the `/backups` staging
+  directory, whose archives are deleted after every run.
 - **rclone extra flags are allowlisted** to transfer-tuning options
   (`--transfers`, `--bwlimit`, `--checkers`, …). Flags that redirect where
   rclone reads or writes, such as `--config` and `--log-file`, are rejected.

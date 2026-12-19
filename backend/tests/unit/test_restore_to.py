@@ -17,6 +17,7 @@ import tarfile
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -417,6 +418,10 @@ class FakeDocker:
         self.stuck = set(stuck)  # volumes whose removal fails
         self.created, self.removed, self.imported, self.stopped = [], [], {}, []
         self.started, self.removed_helpers = [], []
+        # volume -> running containers mounting it (labelled or not)
+        self.volume_users: dict = {}
+        # set to an exception to make every container listing fail
+        self.list_error: Exception | None = None
 
     def volume_exists(self, name):
         return name in self.existing
@@ -451,10 +456,17 @@ class FakeDocker:
         return name not in self.fail_import
 
     def find_containers_by_label(self, *a, **k):
+        if self.list_error is not None:
+            raise self.list_error
         return [{"id": "c1", "name": "app", "status": "running"}]
 
-    def list_containers(self, all=True):
+    def list_containers(self, all=True, strict=False):
         return list(self.all_containers) if all else []
+
+    def running_containers_using_volume(self, name):
+        if self.list_error is not None:
+            raise self.list_error
+        return list(self.volume_users.get(name, []))
 
     def stop_containers(self, ids, *a, **k):
         self.stopped.extend(ids)
@@ -1853,3 +1865,408 @@ def test_ftp_stream_quits_only_after_a_complete_transfer(monkeypatch, complete):
         assert next(iter(stream))
         stream.close()
         assert fake.close_called and not fake.quit_called
+
+
+# ----------------------------------------------------------------------
+# Data safety: local storage vs the temp dir, import names, restore stops
+# ----------------------------------------------------------------------
+
+@pytest.fixture
+def staging(tmp_path, monkeypatch):
+    """BACKUP_TEMP_DIR inside an allowed localfs root, so only the overlap check can refuse it."""
+    from app.config import settings
+    from app.services.storage_service import StorageService
+
+    root = tmp_path / "root"
+    temp_dir = root / "staging"
+    temp_dir.mkdir(parents=True)
+    monkeypatch.setattr(StorageService, "LOCALFS_ROOTS", (str(root),))
+    monkeypatch.setattr(settings, "BACKUP_TEMP_DIR", temp_dir)
+    return temp_dir
+
+
+def _storage_count(name):
+    from app.database import SessionLocal
+    from app.models import StorageBackend
+
+    db = SessionLocal()
+    try:
+        return db.query(StorageBackend).filter(StorageBackend.name == name).count()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("where", ["same", "inside", "parent"])
+def test_localfs_storage_overlapping_the_temp_dir_is_rejected_on_create(
+    app_client, auth_headers, staging, where
+):
+    path = {"same": staging, "inside": staging / "keep", "parent": staging.parent}[where]
+    name = f"overlap-{where}-{next(_n)}"
+    res = app_client.post(
+        "/api/storages",
+        json={"name": name, "type": "localfs", "config": {"path": str(path)}},
+        headers=auth_headers,
+    )
+    assert res.status_code == 422, res.text
+    assert "temporary staging directory" in res.json()["detail"]
+    assert _storage_count(name) == 0
+
+
+def test_localfs_storage_beside_the_temp_dir_is_accepted_and_cannot_move_onto_it(
+    app_client, auth_headers, staging
+):
+    from app.database import SessionLocal
+    from app.models import StorageBackend
+
+    name = f"beside-{next(_n)}"
+    good = staging.parent / "archives"
+    res = app_client.post(
+        "/api/storages",
+        json={"name": name, "type": "localfs", "config": {"path": str(good)}},
+        headers=auth_headers,
+    )
+    assert res.status_code == 201, res.text
+    sid = res.json()["id"]
+    try:
+        res = app_client.put(
+            f"/api/storages/{sid}",
+            json={"config": {"path": str(staging / "x")}},
+            headers=auth_headers,
+        )
+        assert res.status_code == 422, res.text
+        assert json.loads(_storage_config(sid))["path"] == str(good)
+    finally:
+        db = SessionLocal()
+        db.query(StorageBackend).filter(StorageBackend.id == sid).delete()
+        db.commit()
+        db.close()
+
+
+def _storage_config(sid):
+    from app.database import SessionLocal
+    from app.models import StorageBackend
+
+    db = SessionLocal()
+    try:
+        return db.get(StorageBackend, sid).config_json
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("path", ["/backups", "/backups/archive"])
+def test_localfs_storage_under_backups_is_refused_and_points_to_local_backups(path, monkeypatch):
+    """/backups is the default temp dir: it is no longer an allowed root."""
+    from app.config import settings
+    from app.services.storage_service import StorageService
+
+    with pytest.raises(ValueError) as err:
+        StorageService._localfs_resolve(path)
+    assert "/local-backups" in str(err.value)
+
+    # With the default temp dir it is refused as an overlap, naming the fix too.
+    monkeypatch.setattr(settings, "BACKUP_TEMP_DIR", Path("/backups"))
+    with pytest.raises(ValueError) as err:
+        StorageService.validate_localfs_path(path)
+    assert "temporary staging directory" in str(err.value)
+    assert "/local-backups" in str(err.value)
+
+
+def test_localfs_upload_into_the_temp_dir_is_refused(staging):
+    from app.services.storage_service import storage_service
+
+    archive = staging / "job_20261205_120000.tar.gz"
+    archive.write_bytes(b"archive")
+    with pytest.raises(ValueError, match="temporary staging directory"):
+        storage_service.upload("localfs", {"path": str(staging)}, str(archive), archive.name)
+    assert archive.read_bytes() == b"archive"
+
+
+class _BackupDocker:
+    """Just enough Docker for one successful-looking _run_backup."""
+
+    def __init__(self):
+        self.stopped, self.started = [], []
+
+    def find_containers_by_label(self, *a, **k):
+        return [{"id": "c1", "name": "app", "status": "running"}]
+
+    def get_container_volumes(self, cid):
+        return [{"name": "db"}]
+
+    def stop_containers(self, ids, *a, **k):
+        self.stopped.extend(ids)
+        return list(ids)
+
+    def start_containers(self, ids):
+        self.started.extend(ids)
+        return list(ids)
+
+    def export_volume(self, name, dest_dir, owner=None):
+        out = os.path.join(dest_dir, f"{name}.tar")
+        with tarfile.open(out, "w") as tar:
+            data = b"select 1;\n"
+            info = tarfile.TarInfo("dump.sql")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        return out
+
+
+def test_backup_to_a_storage_in_the_temp_dir_fails_and_keeps_no_success(app_client, staging):
+    """Before: the upload saw source == destination, the record was saved as a
+    success, then the temp archive (the only copy) was deleted."""
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord, StorageBackend
+    from app.services.backup_service import backup_service
+
+    n = next(_n)
+    db = SessionLocal()
+    storage = StorageBackend(name=f"tmpstore-{n}", type="localfs",
+                             config_json=json.dumps({"path": str(staging)}))
+    db.add(storage)
+    db.commit()
+    job = BackupJob(name=f"tmpjob-{n}", storage_id=storage.id, label_key="dvbm.job",
+                    label_value=f"tmpjob-{n}")
+    db.add(job)
+    db.commit()
+    job_id, storage_id = job.id, storage.id
+    db.close()
+
+    fake = _BackupDocker()
+    try:
+        with patch("app.services.docker_service.docker_service", fake), \
+             patch("app.services.notification_service.notification_service.notify_event"):
+            backup_service._run_backup(job_id)
+        db = SessionLocal()
+        records = db.query(BackupRecord).filter(BackupRecord.job_id == job_id).all()
+        assert [r.status for r in records] == ["error"]
+        assert "temporary staging directory" in records[0].error_message
+        assert fake.started == ["c1"]
+        db.close()
+    finally:
+        db = SessionLocal()
+        db.query(BackupRecord).filter(BackupRecord.job_id == job_id).delete()
+        db.query(BackupJob).filter(BackupJob.id == job_id).delete()
+        db.query(StorageBackend).filter(StorageBackend.id == storage_id).delete()
+        db.commit()
+        db.close()
+
+
+def test_archive_name_pattern_matches_only_the_jobs_own_names():
+    from app.services.backup_service import archive_name, archive_name_pattern
+
+    when = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+    assert archive_name_pattern("app").match(archive_name("app", when))
+    assert not archive_name_pattern("app").match(archive_name("app_db", when))
+    assert not archive_name_pattern("app_db").match(archive_name("app", when))
+    assert not archive_name_pattern("app").match("app_old.tar.gz")
+    assert not archive_name_pattern("app.x").match(archive_name("appyx", when))
+
+
+@pytest.fixture
+def two_jobs(app_client, archive_dir):
+    """Jobs "<base>" and "<base>_db" sharing one localfs storage."""
+    from app.database import SessionLocal
+    from app.models import BackupJob, BackupRecord, LogEntry, RetentionPolicy, StorageBackend
+
+    n = next(_n)
+    base = f"pfx{n}"
+    db = SessionLocal()
+    storage = StorageBackend(name=f"pfx-store-{n}", type="localfs",
+                             config_json=json.dumps({"path": str(archive_dir)}))
+    db.add(storage)
+    db.commit()
+    policy = RetentionPolicy(name=f"pfx-pol-{n}", retention_days=3650, min_backups=1, max_backups=1)
+    db.add(policy)
+    db.commit()
+    app_job = BackupJob(name=base, storage_id=storage.id, label_key="dvbm.job",
+                        label_value=base, retention_id=policy.id)
+    db_job = BackupJob(name=f"{base}_db", storage_id=storage.id, label_key="dvbm.job",
+                       label_value=f"{base}_db")
+    db.add_all([app_job, db_job])
+    db.commit()
+    files = {
+        "own_old": archive_dir / f"{base}_20261201_120000.tar.gz",
+        "own_new": archive_dir / f"{base}_20261205_120000.tar.gz",
+        "other": archive_dir / f"{base}_db_20261101_120000.tar.gz",
+        "odd": archive_dir / f"{base}_manual.tar.gz",
+    }
+    for f in files.values():
+        f.write_bytes(b"x")
+    ids = {"app": app_job.id, "db": db_job.id, "storage": storage.id, "policy": policy.id}
+    db.close()
+    yield {**ids, "files": files, "base": base}
+
+    db = SessionLocal()
+    db.query(BackupRecord).filter(BackupRecord.job_id.in_([ids["app"], ids["db"]])).delete()
+    db.query(LogEntry).filter(LogEntry.job_name.in_([base, f"{base}_db"])).delete()
+    db.query(BackupJob).filter(BackupJob.id.in_([ids["app"], ids["db"]])).delete()
+    db.query(RetentionPolicy).filter(RetentionPolicy.id == ids["policy"]).delete()
+    db.query(StorageBackend).filter(StorageBackend.id == ids["storage"]).delete()
+    db.commit()
+    db.close()
+
+
+def test_import_does_not_take_another_jobs_archives(app_client, auth_headers, two_jobs):
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    res = app_client.post(f"/api/backups/import?job_id={two_jobs['app']}", headers=auth_headers)
+    assert res.status_code == 200, res.text
+    assert (res.json()["imported"], res.json()["total_found"]) == (2, 2)
+    db = SessionLocal()
+    try:
+        paths = sorted(
+            r.storage_path
+            for r in db.query(BackupRecord).filter(BackupRecord.job_id == two_jobs["app"])
+        )
+    finally:
+        db.close()
+    files = two_jobs["files"]
+    assert paths == sorted([str(files["own_old"]), str(files["own_new"])])
+
+
+def test_retention_after_import_never_prunes_another_jobs_archives(
+    app_client, auth_headers, two_jobs
+):
+    from app.services.rotation_service import rotation_service
+
+    res = app_client.post(f"/api/backups/import?job_id={two_jobs['app']}", headers=auth_headers)
+    assert res.status_code == 200, res.text
+    rotation_service.apply_policy(two_jobs["policy"])
+    files = two_jobs["files"]
+    assert files["other"].exists(), "retention for one job deleted another job's archive"
+    assert files["own_new"].exists()
+    assert not files["own_old"].exists()
+
+
+def _clear_volume_list(record_id):
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    db = SessionLocal()
+    db.get(BackupRecord, record_id).volumes_backed_up = "[]"
+    db.commit()
+    db.close()
+
+
+def test_original_restore_of_a_record_without_volume_list_is_refused(
+    app_client, auth_headers, seeded
+):
+    """Before: an empty list meant "restore whatever the archive names"."""
+    _clear_volume_list(seeded["record"])
+    with patch("app.routers.backups.backup_service.restore_backup") as run:
+        res = app_client.post(f"/api/backups/{seeded['record']}/restore", headers=auth_headers)
+    assert res.status_code == 409, res.text
+    assert "into new volumes" in res.json()["detail"]
+    run.assert_not_called()
+
+    # The worker refuses too, before stopping or writing anything.
+    tid = _queue_task(seeded["record"], target="original")
+    fake = FakeDocker(existing={"db", "files"})
+    _run(seeded["record"], tid, fake)
+    assert fake.imported == {} and fake.stopped == []
+    task = _task(tid)
+    assert task.status == "error" and "does not record which volumes" in task.message
+
+
+def test_record_without_volume_list_can_still_restore_into_new_volumes(seeded):
+    _clear_volume_list(seeded["record"])
+    tid = _queue_task(seeded["record"], volume_map={"db": "db-copy"})
+    fake = FakeDocker()
+    _run(seeded["record"], tid, fake)
+    assert set(fake.imported) == {"db-copy"} and fake.stopped == []
+    assert _task(tid).status == "success"
+
+
+def test_unlabelled_container_using_the_volume_is_stopped_and_restarted(seeded):
+    tid = _queue_task(seeded["record"], target="original")
+    fake = FakeDocker(existing={"db", "files"})
+    fake.volume_users = {
+        "db": [{"id": "c9", "name": "sidecar", "status": "running"}],
+        "files": [{"id": "c1", "name": "app", "status": "running"}],
+    }
+    _run(seeded["record"], tid, fake)
+    assert sorted(fake.stopped) == ["c1", "c9"]
+    assert sorted(fake.started) == ["c1", "c9"]
+    task = _task(tid)
+    assert task.status == "success"
+    assert json.loads(task.containers_stopped) == ["app", "sidecar"]
+
+
+def test_unlabelled_container_stays_stopped_after_an_incomplete_restore(seeded):
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db", "files"}, fail_import={"files"})
+    fake.volume_users = {"files": [{"id": "c9", "name": "sidecar", "status": "running"}]}
+    _run(seeded["record"], tid, fake)
+    assert sorted(fake.stopped) == ["c1", "c9"] and fake.started == []
+    assert "sidecar" in _task(tid).message
+
+
+class _ListFailsClient:
+    """A Docker client whose container listing always fails."""
+
+    class containers:  # noqa: N801 - mirrors docker.DockerClient.containers
+        @staticmethod
+        def list(**kwargs):
+            raise RuntimeError("daemon unreachable")
+
+
+def test_docker_error_while_finding_containers_aborts_restore_before_any_write(seeded):
+    """Before: the listing error was swallowed as "no containers" and the
+    volumes were overwritten with their containers still running."""
+    from unittest.mock import MagicMock
+
+    from app.services.docker_service import DockerService
+
+    svc = DockerService()
+    svc._client = _ListFailsClient()
+    svc.import_volume = MagicMock(return_value=True)
+    svc.stop_containers = MagicMock(side_effect=lambda ids, *a, **k: list(ids))
+    svc.start_containers = MagicMock(return_value=[])
+    tid = _queue_task(seeded["record"], target="original")
+    _run(seeded["record"], tid, svc)
+
+    svc.import_volume.assert_not_called()
+    svc.stop_containers.assert_not_called()
+    task = _task(tid)
+    assert task.status == "error"
+    assert "Could not check which containers use the volumes" in task.message
+    assert "daemon unreachable" in task.message
+
+
+def test_docker_error_listing_volume_users_aborts_restore(seeded):
+    tid = _queue_task(seeded["record"], target="original")
+    fake = FakeDocker(existing={"db", "files"})
+    def broken(name):
+        raise RuntimeError("volume filter failed")
+
+    fake.running_containers_using_volume = broken
+    _run(seeded["record"], tid, fake)
+    assert fake.imported == {} and fake.stopped == [] and fake.started == []
+    assert "volume filter failed" in _task(tid).message
+
+
+def test_running_containers_using_volume_filters_by_volume_and_fails_closed():
+    from unittest.mock import MagicMock
+
+    from app.services.docker_service import DockerService
+
+    svc = DockerService()
+    client = MagicMock()
+    c = MagicMock()
+    c.attrs = {"Mounts": [{"Type": "volume", "Name": "db"}]}
+    c.name, c.short_id, c.status, c.labels = "sidecar", "c9", "running", {}
+    c.image.tags = ["img:1"]
+    client.containers.list.return_value = [c]
+    svc._client = client
+    assert [x["name"] for x in svc.running_containers_using_volume("db")] == ["sidecar"]
+    client.containers.list.assert_called_once_with(all=False, filters={"volume": "db"})
+
+    svc._client = _ListFailsClient()
+    with pytest.raises(RuntimeError, match="daemon unreachable"):
+        svc.running_containers_using_volume("db")
+    with pytest.raises(RuntimeError):
+        svc.find_containers_by_label("k", "v", strict=True)
+    with pytest.raises(RuntimeError):
+        svc.list_containers(all=False, strict=True)
+    assert svc.find_containers_by_label("k", "v") == []

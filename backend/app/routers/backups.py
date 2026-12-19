@@ -32,7 +32,9 @@ from app.services.backup_claims import (
 from app.schemas import BackupRecordOut, RestoreRequest
 from app.services.backup_service import (
     RESTORE_NO_LABEL_MESSAGE,
+    RESTORE_NO_VOLUMES_MESSAGE,
     STORAGE_GONE_MESSAGE,
+    archive_name_pattern,
     backup_service,
     describe_volume_map,
     restore_label,
@@ -102,14 +104,18 @@ def restore_backup(
         raise HTTPException(status_code=409, detail=STORAGE_GONE_MESSAGE)
 
     volume_map: dict[str, str] = {}
+    try:
+        recorded = json.loads(record.volumes_backed_up or "[]")
+    except (json.JSONDecodeError, TypeError):
+        recorded = []
     if body.target == "original":
         if restore_label(record) is None:
             raise HTTPException(status_code=409, detail=RESTORE_NO_LABEL_MESSAGE)
+        # Without a volume list the archive alone would decide which volumes
+        # are wiped and overwritten.
+        if not recorded:
+            raise HTTPException(status_code=409, detail=RESTORE_NO_VOLUMES_MESSAGE)
     else:
-        try:
-            recorded = json.loads(record.volumes_backed_up or "[]")
-        except (json.JSONDecodeError, TypeError):
-            recorded = []
         try:
             volume_map = validate_volume_map(
                 body.volume_map, recorded, docker_service.volume_exists
@@ -420,10 +426,14 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
 
     config = json.loads(storage.config_json or "{}")
 
+    # Only this job's own archive names: the bare "<name>_" prefix also lists
+    # other jobs' archives (job "app" would take "app_db_...").
+    pattern = archive_name_pattern(job.name)
     try:
         files = storage_service.list_files(storage.type, config, prefix=f"{job.name}_")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to list files: {exc}")
+    files = [f for f in files if pattern.match(f["name"])]
 
     # Get existing storage_paths to avoid duplicates
     # Include records kept from a deleted job of the same name, so re-creating
@@ -442,11 +452,6 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
         .all()
     )
 
-    # Pattern: {job_name}_{YYYYMMDD_HHMMSS}.tar.gz
-    pattern = re.compile(
-        rf"^{re.escape(job.name)}_(\d{{4}})(\d{{2}})(\d{{2}})_(\d{{2}})(\d{{2}})(\d{{2}})\.tar\.gz$"
-    )
-
     imported = 0
     skipped = 0
     for f in files:
@@ -454,16 +459,11 @@ def import_backups(job_id: int = Query(...), db: Session = Depends(get_db)):
             skipped += 1
             continue
 
-        # Try to parse timestamp from filename
-        m = pattern.match(f["name"])
-        if m:
-            y, mo, d, h, mi, s = (int(x) for x in m.groups())
-            try:
-                ts = datetime(y, mo, d, h, mi, s, tzinfo=timezone.utc)
-            except ValueError:
-                ts = datetime.now(timezone.utc)
-        else:
-            # Non-standard name but still matches prefix + .tar.gz
+        # Timestamp from the file name (every listed name matched the pattern)
+        y, mo, d, h, mi, s = (int(x) for x in pattern.match(f["name"]).groups())
+        try:
+            ts = datetime(y, mo, d, h, mi, s, tzinfo=timezone.utc)
+        except ValueError:
             ts = datetime.now(timezone.utc)
 
         record = BackupRecord(

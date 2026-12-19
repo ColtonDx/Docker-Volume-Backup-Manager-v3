@@ -32,11 +32,24 @@ def get_storage(storage_id: int, db: Session = Depends(get_db)):
     return storage
 
 
+def _check_localfs_path(storage_type: str, config: dict) -> None:
+    """Refuse a local filesystem path that could not keep its backups (422)."""
+    if storage_type != "localfs":
+        return
+    from app.services.storage_service import StorageService
+
+    try:
+        StorageService.validate_localfs_path(config.get("path") or "/local-backups")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @router.post("", response_model=StorageBackendOut, status_code=201)
 def create_storage(body: StorageBackendCreate, db: Session = Depends(get_db)):
     existing = db.query(StorageBackend).filter(StorageBackend.name == body.name).first()
     if existing:
         raise HTTPException(status_code=409, detail=f"A storage with the name '{body.name}' already exists")
+    _check_localfs_path(body.type, body.config)
     storage = StorageBackend(
         name=body.name,
         type=body.type,
@@ -53,6 +66,11 @@ def update_storage(storage_id: int, body: StorageBackendUpdate, db: Session = De
     storage = db.get(StorageBackend, storage_id)
     if not storage:
         raise HTTPException(status_code=404, detail="Storage backend not found")
+    if body.type is not None or body.config is not None:
+        _check_localfs_path(
+            body.type if body.type is not None else storage.type,
+            body.config if body.config is not None else json.loads(storage.config_json or "{}"),
+        )
     if body.name is not None:
         existing = db.query(StorageBackend).filter(
             StorageBackend.name == body.name,
