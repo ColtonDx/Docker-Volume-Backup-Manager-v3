@@ -69,10 +69,22 @@ describe("RestoreDialog", () => {
 
   it("asks for the volume name when the backup does not list its volumes", () => {
     const { onRestore } = setup({ ...backup, volumes_backed_up: [] });
-    fireEvent.click(screen.getByLabelText(/^New volume/));
+    // "New volume" is already selected: the original volumes are not offered.
     fireEvent.change(screen.getByLabelText("Volume in backup"), { target: { value: "legacy" } });
     fireEvent.click(screen.getByRole("button", { name: /Restore to new volume/ }));
     expect(onRestore).toHaveBeenCalledWith(42, { target: "new", volume_map: { legacy: defaultNewName("legacy") } });
+  });
+
+  it("disables the original volumes when the backup does not list its volumes", () => {
+    const { onRestore } = setup({ ...backup, volumes_backed_up: [] });
+    const original = screen.getByRole("radio", { name: /^Original volume/ });
+    expect((original as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("radio", { name: /^New volume/ }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText(/no record of which volumes it holds/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Restore and overwrite/ })).toBeNull();
+    fireEvent.click(original);
+    expect(screen.queryByRole("button", { name: /Restore and overwrite/ })).toBeNull();
+    expect(onRestore).not.toHaveBeenCalled();
   });
 
   it("downloads", () => {

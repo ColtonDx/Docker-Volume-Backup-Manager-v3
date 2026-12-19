@@ -939,6 +939,8 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 }
 ```
 
+**Response `400`:** the file is invalid and nothing is imported. This includes a local filesystem storage whose path is outside `/local-backups` or overlaps the staging directory (the same rule as `POST /storages`).
+
 ---
 
 ## Data Schemas

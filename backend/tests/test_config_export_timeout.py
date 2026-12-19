@@ -39,7 +39,7 @@ def _make_job(timeout):
     n = next(_n)
     db = SessionLocal()
     try:
-        storage = StorageBackend(name=f"exp-store-{n}", type="localfs", config_json=json.dumps({"path": "/x"}))
+        storage = StorageBackend(name=f"exp-store-{n}", type="localfs", config_json=json.dumps({"path": "/local-backups/x"}))
         db.add(storage)
         db.commit()
         job = BackupJob(name=f"exp-job-{n}", storage_id=storage.id, timeout_seconds=timeout)
