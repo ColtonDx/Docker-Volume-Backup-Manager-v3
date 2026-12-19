@@ -73,7 +73,7 @@ def seeded(client):
             status=status,
             started_at=now - timedelta(hours=i + 1),
             completed_at=now - timedelta(hours=i + 1) + timedelta(minutes=1),
-            storage_path=f"/local-backups/{job.name}_{i}.tar.gz",
+            storage_path=f"/local-backups/{job.name}_2026120{i + 1}_120000.tar.gz",
             size_bytes=1000 + i,
             volumes_backed_up=json.dumps([f"vol-{n}"]),
             containers_stopped="[]",
@@ -202,7 +202,7 @@ def test_restore_of_deleted_job_record_uses_record_storage(client, seeded):
 
     assert calls == [(
         "localfs", {"path": "/local-backups"},
-        f"/local-backups/{seeded['job_name']}_0.tar.gz",
+        f"/local-backups/{seeded['job_name']}_20261201_120000.tar.gz",
     )]
 
 
@@ -215,7 +215,7 @@ def test_restore_of_deleted_job_uses_stored_custom_label(client, seeded):
 
     looked_up = []
 
-    def fake_find(key, value):
+    def fake_find(key, value, **kw):
         looked_up.append((key, value))
         raise RuntimeError("stop here")
 
@@ -251,7 +251,7 @@ def test_restore_after_label_change_and_delete_uses_current_label(client, seeded
 
     looked_up = []
 
-    def fake_find(key, value):
+    def fake_find(key, value, **kw):
         looked_up.append((key, value))
         raise RuntimeError("stop here")
 
@@ -289,6 +289,8 @@ def test_restore_also_stops_recorded_containers(client, seeded):
                return_value=by_label), \
          patch("app.services.docker_service.docker_service.list_containers",
                return_value=running) as list_containers, \
+         patch("app.services.docker_service.docker_service.running_containers_using_volume",
+               return_value=[]), \
          patch("app.services.docker_service.docker_service.stop_containers",
                side_effect=lambda ids: list(ids)) as stop, \
          patch("app.services.docker_service.docker_service.start_containers") as start, \
@@ -296,7 +298,7 @@ def test_restore_also_stops_recorded_containers(client, seeded):
         # No archive was downloaded, so the restore fails after stopping.
         backup_service._run_restore(rid)
 
-    list_containers.assert_called_once_with(all=False)
+    list_containers.assert_called_once_with(all=False, strict=True)
     stop.assert_called_once_with(["bb", "aa"])
     start.assert_called_once_with(["bb", "aa"])
 
@@ -711,7 +713,7 @@ def test_import_skips_kept_archives_of_same_job_on_same_storage(client, seeded):
     new_id = job.id
     db.close()
 
-    paths = [f"/local-backups/{seeded['job_name']}_0.tar.gz"]
+    paths = [f"/local-backups/{seeded['job_name']}_20261201_120000.tar.gz"]
     out = _import_with_files(client, new_id, paths)
     assert (out["imported"], out["skipped"]) == (0, 1)
 
@@ -734,7 +736,7 @@ def test_import_on_other_storage_is_not_deduped_against_kept_history(client, see
     db.close()
 
     try:
-        paths = [f"/local-backups/{seeded['job_name']}_0.tar.gz"]
+        paths = [f"/local-backups/{seeded['job_name']}_20261201_120000.tar.gz"]
         out = _import_with_files(client, new_id, paths)
         assert (out["imported"], out["skipped"]) == (1, 0)
         db = SessionLocal()

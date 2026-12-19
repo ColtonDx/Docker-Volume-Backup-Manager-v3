@@ -97,9 +97,15 @@ class DockerService:
     # Container helpers
     # ------------------------------------------------------------------
 
-    def list_containers(self, all: bool = True) -> list[dict[str, Any]]:
-        """Return simplified container info dicts (cached for _LIST_CACHE_TTL)."""
+    def list_containers(self, all: bool = True, strict: bool = False) -> list[dict[str, Any]]:
+        """Return simplified container info dicts (cached for _LIST_CACHE_TTL).
+
+        With *strict*, an unreachable daemon or a failed listing raises
+        RuntimeError instead of returning [].
+        """
         if not self.client:
+            if strict:
+                raise RuntimeError("Docker is not available")
             return []
 
         if all:
@@ -113,6 +119,8 @@ class DockerService:
             result = [self._container_to_dict(c) for c in containers]
         except Exception as exc:
             logger.error("Failed to list containers: %s", exc)
+            if strict:
+                raise RuntimeError(f"Could not list containers: {exc}") from exc
             return []
 
         if all:
@@ -125,9 +133,17 @@ class DockerService:
         with self._list_lock:
             self._list_cache = None
 
-    def find_containers_by_label(self, label_key: str, label_value: str) -> list[dict[str, Any]]:
-        """Find containers with a specific label key=value."""
+    def find_containers_by_label(
+        self, label_key: str, label_value: str, strict: bool = False
+    ) -> list[dict[str, Any]]:
+        """Find containers with a specific label key=value.
+
+        With *strict*, an unreachable daemon or a failed listing raises
+        RuntimeError instead of returning [] (which would read as "none").
+        """
         if not self.client:
+            if strict:
+                raise RuntimeError("Docker is not available")
             return []
         try:
             containers = self.client.containers.list(
@@ -137,7 +153,29 @@ class DockerService:
             return [self._container_to_dict(c) for c in containers]
         except Exception as exc:
             logger.error("Failed to find containers by label: %s", exc)
+            if strict:
+                raise RuntimeError(f"Could not list containers by label: {exc}") from exc
             return []
+
+    def running_containers_using_volume(self, volume_name: str) -> list[dict[str, Any]]:
+        """Running containers that mount *volume_name*, whatever their labels.
+
+        Fails closed: raises RuntimeError if Docker cannot be asked, so a
+        caller about to overwrite the volume never mistakes an error for
+        "nobody uses it".
+        """
+        if not self.client:
+            raise RuntimeError("Docker is not available")
+        try:
+            containers = self.client.containers.list(
+                all=False, filters={"volume": volume_name}
+            )
+            return [self._container_to_dict(c) for c in containers]
+        except Exception as exc:
+            logger.error("Failed to list containers using volume %s: %s", volume_name, exc)
+            raise RuntimeError(
+                f"Could not list containers using volume {volume_name}: {exc}"
+            ) from exc
 
     def stop_containers(self, container_ids: list[str], timeout: int = 30) -> list[str]:
         """Stop containers by ID. Returns list of successfully stopped IDs.

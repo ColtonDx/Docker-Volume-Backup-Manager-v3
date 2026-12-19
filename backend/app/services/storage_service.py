@@ -321,8 +321,10 @@ class StorageService:
     # ==================================================================
 
     # Local filesystem backends are confined to these roots so an operator
-    # cannot point one at /etc.
-    LOCALFS_ROOTS = ("/local-backups", "/backups")
+    # cannot point one at /etc. /backups is not one of them: it is the
+    # default BACKUP_TEMP_DIR, which is swept on startup and whose archives
+    # are deleted after every run.
+    LOCALFS_ROOTS = ("/local-backups",)
 
     @staticmethod
     def _localfs_resolve(path: str) -> str:
@@ -332,10 +334,49 @@ class StorageService:
             root_real = os.path.realpath(root)
             if resolved == root_real or resolved.startswith(root_real + os.sep):
                 return resolved
-        raise ValueError(
+        message = (
             f"Local path '{path}' is outside the allowed roots "
             f"({', '.join(StorageService.LOCALFS_ROOTS)})"
         )
+        if resolved == "/backups" or resolved.startswith("/backups/"):
+            message += (
+                ". /backups is the temporary staging directory and no longer holds "
+                "backups: move this storage and its archives to /local-backups"
+            )
+        raise ValueError(message)
+
+    @staticmethod
+    def localfs_temp_overlap_error(path: str) -> str | None:
+        """Why *path* cannot hold backups because it overlaps BACKUP_TEMP_DIR, or None.
+
+        The temp directory's archives are deleted after every run and on
+        startup, so a storage that is, contains or sits inside it loses every
+        backup written to it.
+        """
+        from app.config import settings
+
+        temp_dir = os.path.realpath(str(settings.BACKUP_TEMP_DIR))
+        resolved = os.path.realpath(path)
+        if (
+            resolved == temp_dir
+            or resolved.startswith(temp_dir + os.sep)
+            or temp_dir.startswith(resolved + os.sep)
+        ):
+            return (
+                f"Local path '{path}' overlaps the temporary staging directory "
+                f"{settings.BACKUP_TEMP_DIR}, whose archives are deleted after every "
+                "backup. Use a directory under /local-backups instead (bind-mount a "
+                "host directory there) and move any existing archives into it."
+            )
+        return None
+
+    @staticmethod
+    def validate_localfs_path(path: str) -> str:
+        """Resolve a localfs storage path, raising ValueError if it cannot hold backups."""
+        problem = StorageService.localfs_temp_overlap_error(path)
+        if problem:
+            raise ValueError(problem)
+        return StorageService._localfs_resolve(path)
 
     @staticmethod
     def _localfs_size(config: dict, remote_path: str) -> int:
@@ -343,13 +384,11 @@ class StorageService:
 
     @staticmethod
     def _localfs_upload(config: dict, local_path: str, remote_name: str) -> str:
-        dest_dir = StorageService._localfs_resolve(config.get("path", "/local-backups"))
+        # Refused rather than "already in place": the temp archive is deleted
+        # after the run, so the backup would be recorded but gone.
+        dest_dir = StorageService.validate_localfs_path(config.get("path", "/local-backups"))
         os.makedirs(dest_dir, exist_ok=True)
         dest = os.path.join(dest_dir, remote_name)
-        # Avoid error when source and destination resolve to the same file
-        if os.path.abspath(local_path) == os.path.abspath(dest):
-            logger.info("Local FS: file already at destination %s", dest)
-            return dest
         shutil.move(local_path, dest)
         logger.info("Local FS: moved %s -> %s", local_path, dest)
         return dest
@@ -379,6 +418,7 @@ class StorageService:
         # test validates the same directory backups are actually written to.
         path = config.get("path", "/local-backups")
         try:
+            path = StorageService.validate_localfs_path(path)
             os.makedirs(path, exist_ok=True)
             test_file = os.path.join(path, ".dvbm-test")
             Path(test_file).touch()

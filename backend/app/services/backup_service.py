@@ -17,6 +17,7 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 import shutil
 import tarfile
 import threading
@@ -99,6 +100,32 @@ RESTORE_NO_LABEL_MESSAGE = (
     "containers use its volumes, so it cannot be restored safely here. Re-create "
     "the job with the same name and label, or restore the archive manually."
 )
+
+RESTORE_NO_VOLUMES_MESSAGE = (
+    "This backup does not record which volumes it holds (it was imported from "
+    "storage), so restoring over the original volumes could overwrite volumes it "
+    "was never meant to touch. Restore it into new volumes instead, naming the "
+    "volumes to take from the archive, or download the archive."
+)
+
+ARCHIVE_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
+
+
+def archive_name(job_name: str, when: datetime) -> str:
+    """File name of a job's backup archive: ``<job name>_<YYYYMMDD_HHMMSS>.tar.gz``."""
+    return f"{job_name}_{when.strftime(ARCHIVE_TIMESTAMP_FORMAT)}.tar.gz"
+
+
+def archive_name_pattern(job_name: str):
+    """Regex matching exactly the archive names :func:`archive_name` gives *job_name*.
+
+    A bare ``<job name>_`` prefix also matches other jobs' archives (job "app"
+    would take "app_db_..."), so listings must use this. Groups are the
+    timestamp's year, month, day, hour, minute and second.
+    """
+    return re.compile(
+        rf"^{re.escape(job_name)}_(\d{{4}})(\d{{2}})(\d{{2}})_(\d{{2}})(\d{{2}})(\d{{2}})\.tar\.gz$"
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -593,9 +620,8 @@ class BackupService:
             # 4. Export volumes via helper containers and create tar.gz
             temp_dir = settings.BACKUP_TEMP_DIR
             temp_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            archive_name = f"{job.name}_{timestamp}.tar.gz"
-            archive_path = temp_dir / archive_name
+            archive_file = archive_name(job.name, datetime.now(timezone.utc))
+            archive_path = temp_dir / archive_file
 
             import tempfile
             from app.services.tar_utils import append_volume
@@ -648,7 +674,7 @@ class BackupService:
             storage = job.storage
             storage_config = json.loads(storage.config_json or "{}")
             remote_path = storage_service.upload(
-                storage.type, storage_config, str(archive_path), archive_name
+                storage.type, storage_config, str(archive_path), archive_file
             )
 
             # 5b. Verify the uploaded object exists and matches the local size.
@@ -909,6 +935,13 @@ class BackupService:
                 label = restore_label(record)
                 if label is None:
                     raise RuntimeError(RESTORE_NO_LABEL_MESSAGE)
+                # Only volumes this record actually backed up are restored.
+                # Without a list, a crafted, corrupt or mismatched archive
+                # could name any volume on the host and import_volume would
+                # wipe it, so a record without one is refused here.
+                expected = set(_json_list(record.volumes_backed_up))
+                if not expected:
+                    raise RuntimeError(RESTORE_NO_VOLUMES_MESSAGE)
                 self._log(db, "info", job_name, f"Restore started from backup #{backup_id}")
 
             # 1. Download archive from storage
@@ -1010,20 +1043,37 @@ class BackupService:
             # 2. Stop containers
             self._set_stage(db, task, "Stopping containers")
             label_key, label_value = label
-            containers = docker_service.find_containers_by_label(label_key, label_value)
-            running = {c["id"]: c["name"] for c in containers if c["status"] == "running"}
-            # Also the containers this backup stopped, by name: they used these
-            # volumes then, and still may if their label has changed since.
+            # Every lookup is strict: a Docker error must abort the restore
+            # here, before anything is stopped or written, rather than read
+            # as "no containers" and overwrite a volume still in use.
             try:
-                recorded_names = set(json.loads(record.containers_stopped or "[]"))
-            except (json.JSONDecodeError, TypeError):
-                recorded_names = set()
-            if recorded_names:
-                # all=False: only running containers, and not served from the
-                # list cache, so the status is current.
-                for c in docker_service.list_containers(all=False):
-                    if c["name"] in recorded_names and c["id"] not in running:
-                        running[c["id"]] = c["name"]
+                containers = docker_service.find_containers_by_label(
+                    label_key, label_value, strict=True
+                )
+                running = {c["id"]: c["name"] for c in containers if c["status"] == "running"}
+                # Also the containers this backup stopped, by name: they used these
+                # volumes then, and still may if their label has changed since.
+                try:
+                    recorded_names = set(json.loads(record.containers_stopped or "[]"))
+                except (json.JSONDecodeError, TypeError):
+                    recorded_names = set()
+                if recorded_names:
+                    # all=False: only running containers, and not served from the
+                    # list cache, so the status is current.
+                    for c in docker_service.list_containers(all=False, strict=True):
+                        if c["name"] in recorded_names and c["id"] not in running:
+                            running[c["id"]] = c["name"]
+                # And any running container that mounts a volume about to be
+                # overwritten, labelled or not.
+                for vol in sorted(expected):
+                    for c in docker_service.running_containers_using_volume(vol):
+                        if c["id"] not in running:
+                            running[c["id"]] = c["name"]
+            except Exception as exc:
+                raise RuntimeError(
+                    "Could not check which containers use the volumes, so nothing "
+                    f"was stopped or restored: {exc}"
+                ) from exc
             # Recorded before stopping (and required: it raises rather than
             # stop anything unrecorded), so a killed worker's containers are
             # known to the parent and at startup.
@@ -1031,17 +1081,11 @@ class BackupService:
             self._set_task(db, task, containers_stopped=json.dumps(stopped_names))
             stopped = docker_service.stop_containers(list(running))
 
-            # 3. Split the archive per volume and import via helper containers
-            # Only restore volumes this record actually backed up. Without
-            # this, a crafted or corrupt archive can name any volume on the
-            # host and import_volume will wipe it.
-            # Records created by discovery (POST /api/backups/import) have
-            # no recorded volume list, so there is nothing to scope against
-            # and the archive's own directories are used as-is.
-            expected = set(json.loads(record.volumes_backed_up or "[]"))
+            # 3. Split the archive per volume and import via helper containers,
+            # scoped to the record's volume list (checked non-empty above).
             failed_volumes = self._import_archive(
                 db, task, job_name, local_archive,
-                wanted=expected or None,
+                wanted=expected,
                 dest_for=lambda v: v,
                 unexpected_message="Skipping volume(s) not listed in this backup record",
                 owner=owner,
