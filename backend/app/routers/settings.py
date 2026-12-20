@@ -84,6 +84,27 @@ def _import_timeout(value: Any) -> int | None:
         raise HTTPException(status_code=400, detail=f"Invalid timeout_seconds in backup_jobs.json: {value!r}")
 
 
+def _check_imported_localfs_paths(storages_list: list) -> None:
+    """Refuse an import whose local filesystem storages could not keep their backups (400)."""
+    from app.services.storage_service import StorageService
+
+    for item in storages_list:
+        if not isinstance(item, dict) or item.get("type") != "localfs":
+            continue
+        try:
+            config = json.loads(item.get("config_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid JSON in storage_backends.json")
+        path = (config.get("path") if isinstance(config, dict) else None) or "/local-backups"
+        try:
+            StorageService.validate_localfs_path(path)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Storage '{item.get('name', item.get('id'))}' in storage_backends.json: {exc}",
+            )
+
+
 @router.get("", response_model=SettingsBundle)
 def get_settings(db: Session = Depends(get_db)):
     rows = db.query(Setting).all()
@@ -249,6 +270,14 @@ def import_config(
         except json.JSONDecodeError:
             raise HTTPException(status_code=400, detail=f"Invalid JSON in {name}")
 
+    # Checked before anything is written: a local filesystem storage that
+    # overlaps the staging directory (or sits outside the allowed roots) would
+    # record backups whose archives are then deleted. Refused like any other
+    # invalid row in the file, so the import stays all-or-nothing.
+    storages_list = _read_json("storage_backends.json")
+    if storages_list and isinstance(storages_list, list):
+        _check_imported_localfs_paths(storages_list)
+
     imported: dict[str, Any] = {}
     previous_settings = {row.key: _decode_setting(row.value) for row in db.query(Setting).all()}
 
@@ -265,7 +294,6 @@ def import_config(
         imported["settings"] = len(settings_dict)
 
     # ── 2. Storage Backends ────────────────────────────────────────────────
-    storages_list = _read_json("storage_backends.json")
     if storages_list and isinstance(storages_list, list):
         for item in storages_list:
             row = db.get(StorageBackend, item["id"])

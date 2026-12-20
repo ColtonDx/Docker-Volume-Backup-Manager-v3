@@ -88,22 +88,30 @@ def app_env(tmp_path_factory, run_id):
     os.environ.setdefault("JOB_TIMEOUT_SECONDS", "300")
 
     from app import database
-    from app.services import storage_service as storage_module
 
     database.init_db()
-
-    # Local filesystem backends are confined to an allowlist of roots; point
-    # that at the temp directory for the duration of the suite.
-    storage_module.StorageService.LOCALFS_ROOTS = (
-        str(local_backups),
-        str(temp_dir),
-    )
 
     return {
         "data_dir": data_dir,
         "temp_dir": temp_dir,
         "local_backups": local_backups,
     }
+
+
+@pytest.fixture(autouse=True)
+def _localfs_roots(app_env, monkeypatch):
+    """Confine local filesystem backends to the suite's temp directories.
+
+    Patched per test and undone afterwards: a session-wide assignment leaked
+    into every test module collected after this package.
+    """
+    from app.services.storage_service import StorageService
+
+    monkeypatch.setattr(
+        StorageService,
+        "LOCALFS_ROOTS",
+        (str(app_env["local_backups"]), str(app_env["temp_dir"])),
+    )
 
 
 @pytest.fixture

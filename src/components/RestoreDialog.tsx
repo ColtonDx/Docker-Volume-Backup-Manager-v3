@@ -37,17 +37,26 @@ function initialRows(backup: BackupRecord | null): VolumeTargetRow[] {
   return backup.volumes_backed_up.map((v) => ({ source: v, target: defaultNewName(v), include: true }));
 }
 
+/** Imported records list no volumes, so the backend refuses an original-volume restore. */
+function isUnlisted(backup: BackupRecord | null): boolean {
+  return backup !== null && backup.volumes_backed_up.length === 0;
+}
+
+function initialChoice(backup: BackupRecord | null): RestoreChoice {
+  return isUnlisted(backup) ? "new" : "original";
+}
+
 export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending }: RestoreDialogProps) {
-  const [choice, setChoice] = useState<RestoreChoice>("original");
+  const [choice, setChoice] = useState<RestoreChoice>(() => initialChoice(backup));
   const [rows, setRows] = useState<VolumeTargetRow[]>(() => initialRows(backup));
 
   // Reset whenever a different backup is opened.
   useEffect(() => {
-    setChoice("original");
+    setChoice(initialChoice(backup));
     setRows(initialRows(backup));
   }, [backup]);
 
-  const unlisted = backup !== null && backup.volumes_backed_up.length === 0;
+  const unlisted = isUnlisted(backup);
   const { map, errors } = useMemo(() => buildVolumeMap(rows), [rows]);
   const newReady = Object.keys(map).length > 0 && Object.keys(errors).length === 0;
 
@@ -62,6 +71,7 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
       if (!newReady) return;
       onRestore(backup.id, { target: "new", volume_map: map });
     } else {
+      if (unlisted) return;
       onRestore(backup.id, { target: "original" });
     }
     onClose();
@@ -82,10 +92,17 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
           aria-label="Restore to"
         >
           <div className="flex items-start gap-3">
-            <RadioGroupItem value="original" id="restore-original" className="mt-0.5" />
-            <Label htmlFor="restore-original" className="font-normal leading-snug cursor-pointer">
+            <RadioGroupItem value="original" id="restore-original" className="mt-0.5" disabled={unlisted} />
+            <Label
+              htmlFor="restore-original"
+              className={`font-normal leading-snug ${unlisted ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
+            >
               <span className="font-medium">Original volume{backup && backup.volumes_backed_up.length > 1 ? "s" : ""}</span>
-              <span className="block text-xs text-muted-foreground">Overwrite the volumes this backup came from.</span>
+              <span className="block text-xs text-muted-foreground">
+                {unlisted
+                  ? "Not available: this backup was imported, so there is no record of which volumes it holds."
+                  : "Overwrite the volumes this backup came from."}
+              </span>
             </Label>
           </div>
           <div className="flex items-start gap-3">

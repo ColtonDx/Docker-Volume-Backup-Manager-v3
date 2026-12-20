@@ -28,6 +28,19 @@ def client():
 _n = iter(range(1, 1_000_000))
 
 
+@pytest.fixture(scope="module")
+def localfs_root(tmp_path_factory):
+    return tmp_path_factory.mktemp("exp-local")
+
+
+@pytest.fixture(autouse=True)
+def _localfs_roots(localfs_root, monkeypatch):
+    """Pin the allowed localfs roots: the import validates storage paths."""
+    from app.services.storage_service import StorageService
+
+    monkeypatch.setattr(StorageService, "LOCALFS_ROOTS", (str(localfs_root),))
+
+
 # ----------------------------------------------------------------------
 # Config export / import: backup_jobs.timeout_seconds
 # ----------------------------------------------------------------------
@@ -35,11 +48,12 @@ _n = iter(range(1, 1_000_000))
 def _make_job(timeout):
     from app.database import SessionLocal
     from app.models import BackupJob, StorageBackend
+    from app.services.storage_service import StorageService
 
     n = next(_n)
     db = SessionLocal()
     try:
-        storage = StorageBackend(name=f"exp-store-{n}", type="localfs", config_json=json.dumps({"path": "/x"}))
+        storage = StorageBackend(name=f"exp-store-{n}", type="localfs", config_json=json.dumps({"path": f"{StorageService.LOCALFS_ROOTS[0]}/x"}))
         db.add(storage)
         db.commit()
         job = BackupJob(name=f"exp-job-{n}", storage_id=storage.id, timeout_seconds=timeout)
@@ -90,7 +104,14 @@ def _export(client) -> dict[str, bytes]:
     resp = client.get("/api/settings/export")
     assert resp.status_code == 200
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        return {name: zf.read(name) for name in zf.namelist()}
+        files = {name: zf.read(name) for name in zf.namelist()}
+    # The database is shared with other test modules; import only this
+    # module's storages so their rows (and paths) cannot fail the import.
+    storages = json.loads(files["storage_backends.json"])
+    files["storage_backends.json"] = json.dumps(
+        [s for s in storages if s["name"].startswith("exp-store-")]
+    ).encode()
+    return files
 
 
 def _import(client, files: dict[str, bytes]):
