@@ -40,6 +40,14 @@ from app.services.backup_service import (
     restore_label,
 )
 from app.services.restore_targets import RestoreTargetError, validate_volume_map
+from app.services.download_progress import (
+    CANCELLED,
+    COMPLETED,
+    FAILED,
+    DownloadProgress,
+    download_id_for_ticket,
+    download_tracker,
+)
 from app.services.storage_service import ArchiveStream, storage_service
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
@@ -187,23 +195,44 @@ def create_backup_download_ticket(backup_id: int, db: Session = Depends(get_db))
     """
     _downloadable_record(db, backup_id)
     ticket = create_download_ticket(backup_id)
-    return {"url": f"/api/backups/{backup_id}/download?ticket={ticket}", "expires_in": 60}
+    # Not used up by peeking; its id names the download's progress entry.
+    claim = peek_download_ticket(ticket, backup_id)
+    return {
+        "url": f"/api/backups/{backup_id}/download?ticket={ticket}",
+        "expires_in": 60,
+        "download_id": download_id_for_ticket(claim[0]) if claim else None,
+    }
 
 
 class _LoggedDownload:
-    """Reads an ArchiveStream and logs, exactly once, how the download ended."""
+    """Reads an ArchiveStream and logs, exactly once, how the download ended.
 
-    def __init__(self, stream: ArchiveStream, job_name: str, backup_id: int, filename: str) -> None:
+    Also reports its progress (bytes sent so far, and how it ended) to the
+    download tracker, which the UI polls.
+    """
+
+    def __init__(
+        self,
+        stream: ArchiveStream,
+        job_name: str,
+        backup_id: int,
+        filename: str,
+        progress: DownloadProgress | None = None,
+    ) -> None:
         self.stream = stream
         self._job_name = job_name
         self._backup_id = backup_id
         self._filename = filename
+        self._progress = progress
         self._error: Exception | None = None
         self._finished = False
 
     def chunks(self):
         try:
-            yield from self.stream
+            for chunk in self.stream:
+                if self._progress is not None:
+                    download_tracker.progress(self._progress, self.stream.bytes_read)
+                yield chunk
         except Exception as exc:
             self._error = exc
             raise
@@ -220,18 +249,24 @@ class _LoggedDownload:
             return
         self._finished = True
         self.stream.close()
+        error = None
         if self.stream.completed:
+            state = COMPLETED
             level, message = "success", (
                 f"Download completed for backup #{self._backup_id} ({self._filename}, "
                 f"{backup_service._format_size(self.stream.bytes_read)})"
             )
         elif self._error is not None:
+            state, error = FAILED, str(self._error)
             level, message = "error", f"Download of backup #{self._backup_id} failed: {self._error}"
         else:
+            state = CANCELLED
             level, message = "warning", (
                 f"Download of backup #{self._backup_id} did not complete "
                 "(connection closed early)"
             )
+        if self._progress is not None:
+            download_tracker.finish(self._progress, state, self.stream.bytes_read, error)
         _write_log(level, self._job_name, message)
 
 
@@ -316,6 +351,14 @@ def download_backup(
     job_name = record.display_job_name or "unknown"
     filename = _archive_filename(record)
 
+    # Listed as connecting while the storage is reached and the archive found,
+    # which for a remote backend can take a few seconds before any byte is sent.
+    progress = download_tracker.start(
+        backup_id,
+        job_name,
+        filename,
+        download_id_for_ticket(ticket_claim[0]) if ticket_claim is not None else None,
+    )
     try:
         if record.storage_path:
             storage = record.storage
@@ -324,14 +367,17 @@ def download_backup(
         else:
             stream = ArchiveStream.from_local_file(record.file_path)
     except FileNotFoundError:
+        download_tracker.finish(progress, FAILED, error="archive not found on storage")
         _write_log("error", job_name, f"Download of backup #{backup_id} failed: archive not found on storage")
         raise HTTPException(status_code=404, detail="Backup archive not found on storage")
     except Exception as exc:
+        download_tracker.finish(progress, FAILED, error=str(exc))
         _write_log("error", job_name, f"Download of backup #{backup_id} failed: {exc}")
         raise HTTPException(status_code=502, detail=f"Could not read the archive from storage: {exc}")
 
     if ticket_claim is not None and not redeem_download_ticket_claim(ticket_claim):
         stream.close()
+        download_tracker.discard(progress)
         raise HTTPException(status_code=401, detail="This download link has already been used")
 
     _write_log("info", job_name, f"Download started for backup #{backup_id} ({filename})")
@@ -342,8 +388,11 @@ def download_backup(
     }
     if stream.size is not None:
         headers["Content-Length"] = str(stream.size)
+    # Without a size from the storage, the recorded size gives the UI an
+    # estimate; it is never sent as Content-Length.
+    download_tracker.streaming(progress, stream.size if stream.size is not None else record.size_bytes)
     return _ArchiveResponse(
-        _LoggedDownload(stream, job_name, backup_id, filename),
+        _LoggedDownload(stream, job_name, backup_id, filename, progress),
         media_type="application/gzip",
         headers=headers,
     )

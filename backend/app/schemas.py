@@ -335,6 +335,23 @@ class RestoreRequest(BaseModel):
         return self
 
 
+class DownloadProgressOut(BaseModel):
+    """An archive download being streamed to a browser, or one that just ended."""
+
+    id: str
+    backup_id: int
+    job_name: str = ""
+    filename: str
+    # From the storage when it reports a size, else the recorded backup size.
+    total_bytes: int | None = None
+    bytes_sent: int = 0
+    # connecting | streaming | completed | failed | cancelled
+    state: str
+    error: str | None = None
+    started_at: datetime
+    finished_at: datetime | None = None
+
+
 class RestoreTaskOut(BaseModel):
     id: int
     backup_id: int | None = None
