@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/table";
 import { fetchJobs } from "@/api";
 import { RestoreQueue } from "@/components/RestoreQueue";
+import { DownloadQueue } from "@/components/DownloadQueue";
 
 export default function ActiveJobs() {
   const navigate = useNavigate();
@@ -29,7 +30,7 @@ export default function ActiveJobs() {
     <div>
       <PageHeader
         title="Job Queue"
-        description="Backups and restores currently running or waiting in the queue"
+        description="Backups, restores and downloads currently running or waiting in the queue"
       />
 
       <Card className="glass-panel border-border animate-fade-in">
@@ -85,6 +86,8 @@ export default function ActiveJobs() {
           )}
         </CardContent>
       </Card>
+
+      <DownloadQueue />
 
       <RestoreQueue />
     </div>

@@ -1,6 +1,6 @@
 import { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
-import { RotateCcw, Search, RefreshCw, CheckCircle, Clock, Database, X, ArrowUp, ArrowDown, ArrowUpDown, FileUp, Trash2, Info, AlertTriangle } from "lucide-react";
+import { RotateCcw, Loader2, Search, RefreshCw, CheckCircle, Clock, Database, X, ArrowUp, ArrowDown, ArrowUpDown, FileUp, Trash2, Info, AlertTriangle } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -34,9 +34,11 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { fetchBackups, restoreBackup, deleteBackup, fetchJobs, importBackups, createDownloadTicket } from "@/api";
+import { fetchBackups, restoreBackup, deleteBackup, fetchJobs, importBackups, createDownloadTicket, fetchDownloads, fetchRestores } from "@/api";
 import type { BackupRecord, RestoreRequest } from "@/api/types";
 import { RestoreDialog } from "@/components/RestoreDialog";
+import { RestoreActivity } from "@/components/RestoreActivity";
+import { busyBackups, type PendingAction } from "@/lib/restoreActivity";
 import {
   RESTORE_BACKUP_PARAM,
   RESTORE_LIST_LIMIT,
@@ -150,16 +152,54 @@ export default function Restore() {
     return [...set].sort();
   }, [listedBackups]);
 
+  // Restores and downloads confirmed on this page, shown as in progress from
+  // the moment they are confirmed until the server reports how they ended.
+  const [pendingActions, setPendingActions] = useState<PendingAction[]>([]);
+  const pendingSeq = useRef(0);
+  const addPending = (action: Omit<PendingAction, "key">): string => {
+    const key = `action-${++pendingSeq.current}`;
+    setPendingActions((prev) => [...prev, { ...action, key } as PendingAction]);
+    return key;
+  };
+  const updatePending = (key: string, patch: Partial<PendingAction>) =>
+    setPendingActions((prev) => prev.map((p) => (p.key === key ? ({ ...p, ...patch } as PendingAction) : p)));
+  const resolvePending = useCallback(
+    (key: string) => setPendingActions((prev) => prev.filter((p) => p.key !== key)),
+    [],
+  );
+
   const restoreMutation = useMutation({
     mutationFn: ({ id, body }: { id: number; body: RestoreRequest }) => restoreBackup(id, body),
     onSuccess: (res) => {
-      toast.success(res.message, { description: "Follow its progress in the Job Queue." });
+      toast.success(res.message, { description: "Its progress is shown on this page and in the Job Queue." });
       queryClient.invalidateQueries({ queryKey: ["backups"] });
       queryClient.invalidateQueries({ queryKey: ["logs"] });
       queryClient.invalidateQueries({ queryKey: ["restores"] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
+
+  // The same cache entries RestoreActivity polls: used to mark busy rows.
+  const { data: downloads = [] } = useQuery({ queryKey: ["downloads"], queryFn: fetchDownloads });
+  const { data: restoreTasks = [] } = useQuery({
+    queryKey: ["restores"],
+    queryFn: () => fetchRestores({ limit: 50 }),
+  });
+  const busy = useMemo(
+    () => busyBackups(pendingActions, restoreTasks, downloads),
+    [pendingActions, restoreTasks, downloads],
+  );
+
+  const startRestore = async (id: number, body: RestoreRequest) => {
+    const key = addPending({ kind: "restore", backupId: id });
+    try {
+      const res = await restoreMutation.mutateAsync({ id, body });
+      updatePending(key, { restoreId: res.restore_id });
+    } catch (err) {
+      resolvePending(key);
+      throw err;
+    }
+  };
 
   // A browser download cannot send the auth header, so ask for a one-time
   // link first; the browser then streams the file straight to disk.
@@ -172,11 +212,24 @@ export default function Restore() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      toast.success(`Downloading backup #${id}`);
+      toast.success(`Downloading backup #${id}`, { description: "Its progress is shown on this page." });
       queryClient.invalidateQueries({ queryKey: ["logs"] });
+      queryClient.invalidateQueries({ queryKey: ["downloads"] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
+
+  const startDownload = async (id: number) => {
+    const key = addPending({ kind: "download", backupId: id });
+    try {
+      const ticket = await downloadMutation.mutateAsync(id);
+      // Without an id (an older server) the row can only wait for the timeout.
+      updatePending(key, { downloadId: ticket.download_id ?? undefined, issuedAt: Date.now() });
+    } catch (err) {
+      resolvePending(key);
+      throw err;
+    }
+  };
 
   const deleteMutation = useMutation({
     mutationFn: deleteBackup,
@@ -291,6 +344,8 @@ export default function Restore() {
           </Button>
         }
       />
+
+      <RestoreActivity pending={pendingActions} onResolved={resolvePending} />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
         <Card className="glass-panel border-border animate-fade-in min-w-0">
@@ -501,6 +556,15 @@ export default function Restore() {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex flex-wrap items-center justify-end gap-2">
+                        {busy.has(backup.id) && (
+                          <span
+                            className="inline-flex items-center gap-1 text-xs text-primary whitespace-nowrap"
+                            data-testid={`backup-busy-${backup.id}`}
+                          >
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                            {busy.get(backup.id)}
+                          </span>
+                        )}
                         {!isRestorable(backup) && (
                           <span
                             id={`backup-reason-${backup.id}`}
@@ -549,9 +613,9 @@ export default function Restore() {
       <RestoreDialog
         backup={restoreTarget}
         onClose={() => setRestoreTarget(null)}
-        onRestore={(id, body) => restoreMutation.mutate({ id, body })}
-        onDownload={(id) => downloadMutation.mutate(id)}
-        pending={restoreMutation.isPending}
+        onRestore={startRestore}
+        onDownload={startDownload}
+        pending={restoreMutation.isPending || downloadMutation.isPending}
       />
 
       <AlertDialog open={deleteId !== null} onOpenChange={(open) => !open && setDeleteId(null)}>
