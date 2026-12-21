@@ -42,12 +42,14 @@ RUN set -eux; \
 
 WORKDIR /app
 
-# Python dependencies
+# Python dependencies. The base image's bundled ensurepip wheel is an older pip;
+# remove it so only the upgraded pip ships.
 COPY backend/requirements.txt .
 RUN apt-get update && \
     apt-get install -y --no-install-recommends gcc && \
     pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
+    rm -f /usr/local/lib/python3.12/ensurepip/_bundled/pip-*.whl && \
     apt-get purge -y gcc && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
