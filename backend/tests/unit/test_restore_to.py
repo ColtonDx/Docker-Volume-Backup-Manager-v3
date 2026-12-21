@@ -937,6 +937,201 @@ def test_archive_filename_is_header_safe():
 
 
 # ----------------------------------------------------------------------
+# Download progress (the UI's in-progress indicator)
+# ----------------------------------------------------------------------
+
+@pytest.fixture
+def tracker():
+    from app.services.download_progress import download_tracker
+
+    download_tracker.clear()
+    yield download_tracker
+    download_tracker.clear()
+
+
+def _downloads(app_client, auth_headers):
+    res = app_client.get("/api/restores/downloads", headers=auth_headers)
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _run_download(path, headers, on_body=None, receive_disconnect=False):
+    """Drive the app directly, so the test sees each body message as it is sent."""
+    import anyio
+
+    from app.main import app
+
+    async def run():
+        async def receive():
+            if receive_disconnect:
+                await anyio.sleep_forever()
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and on_body is not None:
+                on_body(message)
+
+        query = path.split("?", 1)[1].encode() if "?" in path else b""
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": "GET", "scheme": "http",
+            "path": path.split("?", 1)[0], "raw_path": path.split("?", 1)[0].encode(),
+            "query_string": query, "root_path": "",
+            "headers": [(b"host", b"testserver")] + [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+            "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+        }
+        with anyio.fail_after(30):
+            await app(scope, receive, send)
+
+    anyio.run(run)
+
+
+def test_downloads_list_requires_auth(app_client):
+    assert app_client.get("/api/restores/downloads").status_code == 401
+
+
+def test_ticket_download_is_listed_under_the_tickets_download_id(app_client, auth_headers, seeded, tracker):
+    res = app_client.post(f"/api/backups/{seeded['record']}/download-ticket", headers=auth_headers)
+    body = res.json()
+    assert isinstance(body["download_id"], str) and body["download_id"]
+    assert _downloads(app_client, auth_headers) == []  # nothing until the browser asks
+
+    assert app_client.get(body["url"]).status_code == 200
+    [entry] = _downloads(app_client, auth_headers)
+    size = len(seeded["bytes"])
+    assert entry["id"] == body["download_id"]
+    assert entry["backup_id"] == seeded["record"]
+    assert entry["filename"] == seeded["archive"].name
+    assert entry["state"] == "completed"
+    assert entry["bytes_sent"] == entry["total_bytes"] == size
+    assert entry["finished_at"] is not None and entry["error"] is None
+
+
+def test_download_progress_updates_while_streaming(app_client, auth_headers, seeded, tracker, monkeypatch):
+    from app.services.storage_service import ArchiveStream
+
+    monkeypatch.setattr(ArchiveStream, "CHUNK_SIZE", 50)
+    size = len(seeded["bytes"])
+    assert size > 150
+    seen = []
+
+    def on_body(message):
+        if message.get("body"):
+            [entry] = tracker.list()
+            seen.append((entry["state"], entry["bytes_sent"], entry["total_bytes"]))
+
+    _run_download(f"/api/backups/{seeded['record']}/download", auth_headers, on_body)
+    # Each chunk is counted before it is sent, so the indicator never lags behind.
+    assert seen[0] == ("streaming", 50, size)
+    assert len(seen) == -(-size // 50)
+    assert [b for _, b, _ in seen] == sorted({b for _, b, _ in seen})
+    assert all(state == "streaming" for state, _, _ in seen)
+    [entry] = tracker.list()
+    assert entry["state"] == "completed" and entry["bytes_sent"] == size
+
+
+def test_download_failure_midway_is_marked_failed(app_client, auth_headers, seeded, tracker, monkeypatch):
+    import contextlib
+
+    from app.services.storage_service import ArchiveStream, storage_service
+
+    # The storage claims 2000 bytes but the connection ends after 500.
+    stream = ArchiveStream(io.BytesIO(b"x" * 500).read, 2000, contextlib.ExitStack())
+    monkeypatch.setattr(storage_service, "open_stream", lambda *a, **k: stream)
+    with pytest.raises(RuntimeError):
+        _run_download(f"/api/backups/{seeded['record']}/download", auth_headers)
+    [entry] = tracker.list()
+    assert entry["state"] == "failed"
+    assert entry["bytes_sent"] == 500 and entry["total_bytes"] == 2000
+    assert "expected 2000" in entry["error"]
+
+
+def test_download_that_cannot_open_storage_is_marked_failed(app_client, auth_headers, seeded, tracker, monkeypatch):
+    from app.services.storage_service import storage_service
+
+    def boom(*a, **k):
+        raise ConnectionError("storage unreachable")
+
+    monkeypatch.setattr(storage_service, "open_stream", boom)
+    res = app_client.get(f"/api/backups/{seeded['record']}/download", headers=auth_headers)
+    assert res.status_code == 502
+    [entry] = _downloads(app_client, auth_headers)
+    assert entry["state"] == "failed" and "storage unreachable" in entry["error"]
+
+
+def test_download_connecting_state_is_listed_before_any_byte(app_client, auth_headers, seeded, tracker, monkeypatch):
+    """A remote backend can take seconds to find the archive: that wait is visible."""
+    from app.services.storage_service import ArchiveStream, storage_service
+
+    states = []
+
+    def slow_open(*a, **k):
+        states.append([e["state"] for e in tracker.list()])
+        return ArchiveStream.from_local_file(str(seeded["archive"]))
+
+    monkeypatch.setattr(storage_service, "open_stream", slow_open)
+    assert app_client.get(f"/api/backups/{seeded['record']}/download", headers=auth_headers).status_code == 200
+    assert states == [["connecting"]]
+
+
+def test_download_size_unknown_uses_recorded_size_as_estimate(app_client, auth_headers, seeded, tracker, monkeypatch):
+    import contextlib
+
+    from app.services.storage_service import ArchiveStream, storage_service
+
+    data = seeded["bytes"]
+    stream = ArchiveStream(io.BytesIO(data).read, None, contextlib.ExitStack())
+    monkeypatch.setattr(storage_service, "open_stream", lambda *a, **k: stream)
+    res = app_client.get(f"/api/backups/{seeded['record']}/download", headers=auth_headers)
+    assert res.status_code == 200 and res.content == data
+    assert "content-length" not in res.headers or res.headers["content-length"] == str(len(data))
+    [entry] = _downloads(app_client, auth_headers)
+    assert entry["total_bytes"] == len(data) and entry["state"] == "completed"
+
+
+def test_replayed_ticket_leaves_the_first_download_alone(app_client, auth_headers, seeded, tracker):
+    body = app_client.post(f"/api/backups/{seeded['record']}/download-ticket", headers=auth_headers).json()
+    assert app_client.get(body["url"]).status_code == 200
+    assert app_client.get(body["url"]).status_code == 401
+    [entry] = _downloads(app_client, auth_headers)
+    assert entry["id"] == body["download_id"] and entry["state"] == "completed"
+
+
+def test_tracker_keeps_finished_downloads_briefly(monkeypatch):
+    from app.services import download_progress as dp
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(dp.time, "monotonic", lambda: clock["t"])
+    t = dp.DownloadTracker()
+    a = t.start(1, "job", "a.tar.gz", "same")
+    b = t.start(2, "job", "b.tar.gz", "same")
+    assert a.id == "same" and b.id != "same"  # an id in use is never shared
+    t.streaming(a, 100)
+    t.progress(a, 40)
+    t.finish(a, dp.CANCELLED, 40)
+    t.finish(a, dp.COMPLETED, 100)  # only the first outcome counts
+    t.progress(a, 90)
+    assert [(e["id"], e["state"], e["bytes_sent"]) for e in t.list()] == [
+        (b.id, "connecting", 0),
+        ("same", "cancelled", 40),
+    ]
+    clock["t"] += t.RETAIN_SECONDS + 1
+    assert [e["id"] for e in t.list()] == [b.id]  # finished one gone, active one kept
+    clock["t"] += t.STALE_SECONDS
+    assert t.list() == []  # an active entry left behind does not stay forever
+
+
+def test_tracker_caps_finished_entries():
+    from app.services import download_progress as dp
+
+    t = dp.DownloadTracker()
+    for n in range(t.MAX_FINISHED + 5):
+        item = t.start(n, "job", "x.tar.gz")
+        t.finish(item, dp.COMPLETED, 1)
+    assert len(t.list()) == t.MAX_FINISHED
+
+
+# ----------------------------------------------------------------------
 # ArchiveStream and per-backend streams
 # ----------------------------------------------------------------------
 
@@ -1278,8 +1473,10 @@ def test_download_disconnect_closes_the_stream_and_logs(seeded, auth_headers, mo
     from starlette.requests import ClientDisconnect
 
     from app.main import app
+    from app.services.download_progress import download_tracker
     from app.services.storage_service import storage_service
 
+    download_tracker.clear()
     stream, closed = _endless_stream()
     monkeypatch.setattr(storage_service, "open_stream", lambda *a, **k: stream)
 
@@ -1320,6 +1517,9 @@ def test_download_disconnect_closes_the_stream_and_logs(seeded, auth_headers, mo
     assert not stream.completed
     level, msg = _logs(seeded["job_name"])[-1]
     assert level == "warning" and "did not complete" in msg
+    # The in-progress indicator clears: the download shows as cancelled.
+    entry = next(e for e in download_tracker.list() if e["backup_id"] == seeded["record"])
+    assert entry["state"] == "cancelled" and 0 < entry["bytes_sent"] < stream.size
 
 
 def test_rclone_stream_close_kills_rclone(tmp_path, monkeypatch):

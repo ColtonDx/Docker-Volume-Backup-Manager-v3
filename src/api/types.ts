@@ -283,6 +283,25 @@ export interface RestoreTask {
 export interface DownloadTicket {
   url: string;
   expires_in: number;
+  /** Id of this download in GET /restores/downloads once the browser starts it. */
+  download_id: string | null;
+}
+
+export type DownloadState = "connecting" | "streaming" | "completed" | "failed" | "cancelled";
+
+/** An archive download being streamed to a browser, or one that ended in the last minute. */
+export interface DownloadProgress {
+  id: string;
+  backup_id: number;
+  job_name: string;
+  filename: string;
+  /** From the storage when it reports a size, else the recorded backup size; null if neither. */
+  total_bytes: number | null;
+  bytes_sent: number;
+  state: DownloadState;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
 }
 
 export interface TestResponse {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Download, RotateCcw, CopyPlus } from "lucide-react";
+import { Download, RotateCcw, CopyPlus, Loader2 } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -23,8 +23,14 @@ interface RestoreDialogProps {
   /** The backup to restore; the dialog is open while this is set. */
   backup: BackupRecord | null;
   onClose: () => void;
-  onRestore: (backupId: number, body: RestoreRequest) => void;
-  onDownload: (backupId: number) => void;
+  /**
+   * Start the restore. If this returns a promise, the dialog stays open with
+   * its button showing progress until it settles, and closes once it resolves
+   * (a rejection keeps it open, so the choice can be retried).
+   */
+  onRestore: (backupId: number, body: RestoreRequest) => void | Promise<unknown>;
+  /** Start the download; a returned promise is handled as for onRestore. */
+  onDownload: (backupId: number) => void | Promise<unknown>;
   pending?: boolean;
 }
 
@@ -49,12 +55,16 @@ function initialChoice(backup: BackupRecord | null): RestoreChoice {
 export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending }: RestoreDialogProps) {
   const [choice, setChoice] = useState<RestoreChoice>(() => initialChoice(backup));
   const [rows, setRows] = useState<VolumeTargetRow[]>(() => initialRows(backup));
+  const [submitting, setSubmitting] = useState(false);
 
   // Reset whenever a different backup is opened.
   useEffect(() => {
     setChoice(initialChoice(backup));
     setRows(initialRows(backup));
+    setSubmitting(false);
   }, [backup]);
+
+  const busy = submitting || pending === true;
 
   const unlisted = isUnlisted(backup);
   const { map, errors } = useMemo(() => buildVolumeMap(rows), [rows]);
@@ -64,18 +74,36 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
     setRows((prev) => prev.map((r, j) => (j === i ? { ...r, ...patch } : r)));
 
   const submit = () => {
-    if (!backup) return;
+    if (!backup || busy) return;
+    let started: void | Promise<unknown>;
     if (choice === "download") {
-      onDownload(backup.id);
+      started = onDownload(backup.id);
     } else if (choice === "new") {
       if (!newReady) return;
-      onRestore(backup.id, { target: "new", volume_map: map });
+      started = onRestore(backup.id, { target: "new", volume_map: map });
     } else {
       if (unlisted) return;
-      onRestore(backup.id, { target: "original" });
+      started = onRestore(backup.id, { target: "original" });
     }
-    onClose();
+    if (!started) {
+      onClose();
+      return;
+    }
+    setSubmitting(true);
+    started.then(
+      () => {
+        setSubmitting(false);
+        onClose();
+      },
+      () => setSubmitting(false), // the caller reports the error; stay open to retry
+    );
   };
+
+  const startingLabel = (
+    <>
+      <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Starting…
+    </>
+  );
 
   return (
     <AlertDialog open={backup !== null} onOpenChange={(open) => !open && onClose()}>
@@ -193,18 +221,24 @@ export function RestoreDialog({ backup, onClose, onRestore, onDownload, pending 
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
           {choice === "original" && (
-            <Button variant="destructive" className="gap-1.5" disabled={pending} onClick={submit}>
-              <RotateCcw className="h-4 w-4" /> Restore and overwrite
+            <Button variant="destructive" className="gap-1.5" disabled={busy} aria-busy={busy} onClick={submit}>
+              {busy ? startingLabel : <><RotateCcw className="h-4 w-4" /> Restore and overwrite</>}
             </Button>
           )}
           {choice === "new" && (
-            <Button className="gap-1.5" disabled={pending || !newReady} onClick={submit}>
-              <CopyPlus className="h-4 w-4" /> Restore to new volume{rows.filter((r) => r.include).length > 1 ? "s" : ""}
+            <Button className="gap-1.5" disabled={busy || !newReady} aria-busy={busy} onClick={submit}>
+              {busy ? (
+                startingLabel
+              ) : (
+                <>
+                  <CopyPlus className="h-4 w-4" /> Restore to new volume{rows.filter((r) => r.include).length > 1 ? "s" : ""}
+                </>
+              )}
             </Button>
           )}
           {choice === "download" && (
-            <Button className="gap-1.5" onClick={submit}>
-              <Download className="h-4 w-4" /> Download
+            <Button className="gap-1.5" disabled={busy} aria-busy={busy} onClick={submit}>
+              {busy ? startingLabel : <><Download className="h-4 w-4" /> Download</>}
             </Button>
           )}
         </AlertDialogFooter>

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { RestoreDialog } from "./RestoreDialog";
 import type { BackupRecord } from "@/api/types";
 import { defaultNewName } from "@/lib/restoreTargets";
@@ -85,6 +85,34 @@ describe("RestoreDialog", () => {
     fireEvent.click(original);
     expect(screen.queryByRole("button", { name: /Restore and overwrite/ })).toBeNull();
     expect(onRestore).not.toHaveBeenCalled();
+  });
+
+  it("keeps the dialog open with a pending button until the restore has started", async () => {
+    let resolve!: () => void;
+    const onRestore = vi.fn(() => new Promise<void>((r) => { resolve = r; }));
+    const onClose = vi.fn();
+    render(<RestoreDialog backup={backup} onClose={onClose} onRestore={onRestore} onDownload={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Restore and overwrite/ }));
+    const button = screen.getByRole("button", { name: /Starting…/ }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    // A second click while starting does not send a second restore.
+    fireEvent.click(button);
+    expect(onRestore).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => resolve());
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("stays open to retry when starting fails", async () => {
+    const onDownload = vi.fn(() => Promise.reject(new Error("nope")));
+    const onClose = vi.fn();
+    render(<RestoreDialog backup={backup} onClose={onClose} onRestore={vi.fn()} onDownload={onDownload} />);
+    fireEvent.click(screen.getByLabelText(/^Download/));
+    fireEvent.click(screen.getByRole("button", { name: /^Download$/ }));
+    expect(screen.getByRole("button", { name: /Starting…/ })).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Download$/ })).toBeTruthy());
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("downloads", () => {

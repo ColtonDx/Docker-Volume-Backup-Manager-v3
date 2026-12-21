@@ -17,6 +17,7 @@ import type {
   RestoreRequest,
   RestoreResponse,
   RestoreTask,
+  DownloadProgress,
   NotificationChannel,
   NotificationChannelCreate,
   NotificationChannelUpdate,
@@ -125,6 +126,8 @@ export const fetchRestores = (params?: { active?: boolean; limit?: number }) => 
   const qs = q.toString();
   return api.get<RestoreTask[]>(`/restores${qs ? `?${qs}` : ""}`);
 };
+/** Archive downloads in progress, then ones that ended in the last minute. */
+export const fetchDownloads = () => api.get<DownloadProgress[]>("/restores/downloads");
 export const deleteBackup = (id: number) => api.delete<DeleteBackupResponse>(`/backups/${id}`);
 export const importBackups = (jobId: number) => api.post<ImportBackupsResponse>(`/backups/import?job_id=${jobId}`);
 

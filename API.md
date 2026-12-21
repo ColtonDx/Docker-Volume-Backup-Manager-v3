@@ -598,8 +598,11 @@ several workers a ticket could be used once per worker within its 60 seconds.
 
 **Response `200`:**
 ```json
-{ "url": "/api/backups/42/download?ticket=eyJ...", "expires_in": 60 }
+{ "url": "/api/backups/42/download?ticket=eyJ...", "expires_in": 60, "download_id": "3f0c9a1b2d4e5f60" }
 ```
+
+`download_id` is the id this download will have in `GET /restores/downloads`
+once the browser opens the URL.
 
 **Response `400`:** Not a completed (`success` or `warning`) backup  
 **Response `404`:** Not found, or no archive recorded  
@@ -628,7 +631,8 @@ the archive is missing from storage
 **Response `502`:** The storage backend could not be read
 
 Each download is logged: `info` when it starts, `success` when it completes,
-`error` or `warning` if it fails or the connection closes early.
+`error` or `warning` if it fails or the connection closes early. Its progress
+is listed by `GET /restores/downloads` while it runs.
 
 ---
 
@@ -657,6 +661,35 @@ queued and running restores, `backup_id=`, `limit=` (default 50, max 500).
 `status` is `queued`, `running`, `success`, `warning` (some volumes failed) or
 `error`; `stage` describes a queued or running restore and `message` the result.
 `backup_id` becomes `null` if the backup record is later deleted.
+
+### `GET /restores/downloads`
+
+Archive downloads (`GET /backups/{backup_id}/download`) in progress, oldest
+first, then those that ended in the last minute, newest first. Kept in memory
+only, so the list is empty after a restart.
+
+**Response `200`:** `DownloadProgress[]`
+```json
+[{
+  "id": "3f0c9a1b2d4e5f60",
+  "backup_id": 42,
+  "job_name": "app",
+  "filename": "app_20261205_120000.tar.gz",
+  "total_bytes": 314572800,
+  "bytes_sent": 104857600,
+  "state": "streaming",
+  "error": null,
+  "started_at": "2026-12-05T12:00:00Z",
+  "finished_at": null
+}]
+```
+
+`state` is `connecting` (reaching the storage and finding the archive),
+`streaming`, `completed`, `failed` (with `error`) or `cancelled` (the connection
+closed before the end). `bytes_sent` counts bytes handed to the connection, so
+it can run slightly ahead of what the browser has saved. `total_bytes` is the
+size reported by the storage or, when it reports none, the recorded backup
+size; `null` while connecting.
 
 ### `GET /restores/{restore_id}`
 
