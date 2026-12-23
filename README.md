@@ -478,9 +478,9 @@ Each job also has an optional `timeout_seconds` field. If the job runs longer th
 The Restore page lists all recorded successful backups. Clicking Restore on a backup asks where to restore it to:
 
 - **Original volume(s)**: overwrite the volumes the backup came from. This:
-  1. Downloads the archive from the storage backend to the staging directory.
+  1. Downloads the archive from the storage backend to the staging directory and checks it. If it is damaged, or one of the backup's volumes is not in it, the restore fails here, with nothing stopped or written.
   2. Stops the containers associated with the job, plus any other running container that mounts one of the backup's volumes, labelled or not. If Docker cannot say which containers use the volumes, the restore fails here, before anything is stopped or written.
-  3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
+  3. Imports each volume back into the named Docker volume using a temporary helper container.
   4. Restarts the containers.
   5. Deletes the local copy of the archive.
 
@@ -701,9 +701,9 @@ Each job also has an optional `timeout_seconds` field. If the job runs longer th
 
 The Restore page lists all recorded successful backups. Selecting a backup and clicking Restore:
 
-1. Downloads the archive from the storage backend to the staging directory.
+1. Downloads the archive from the storage backend to the staging directory and checks it. If it is damaged, or one of the backup's volumes is not in it, the restore fails with nothing stopped or written.
 2. Stops the containers associated with the job, plus any other running container that mounts one of the backup's volumes. If Docker cannot say which containers use the volumes, the restore fails before anything is stopped or written.
-3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
+3. Imports each volume back into the named Docker volume using a temporary helper container.
 4. Restarts the containers.
 5. Deletes the local copy of the archive.
 

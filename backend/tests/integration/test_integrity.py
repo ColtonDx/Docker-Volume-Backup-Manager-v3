@@ -515,6 +515,28 @@ def test_import_of_an_empty_volume_empties_it_and_succeeds(env, tmp_path):
     assert env.read_volume(vol) == {}
 
 
+def test_backup_and_restore_of_an_empty_volume(env, make_storage, make_job, localfs_config):
+    """Empty when backed up means empty after a restore, not "missing"."""
+    from app.database import SessionLocal
+    from app.models import LogEntry
+
+    job_name = f"empty-{env.run_id}"
+    empty = env.create_volume("rt-empty")
+    full = env.create_volume("rt-full", {"keep.txt": "x"})
+    env.create_workload("rt-app", volumes={empty: "/e", full: "/f"}, labels={LABEL_KEY: job_name})
+    storage = make_storage(f"empty-store-{env.run_id}", "localfs", localfs_config)
+    record = run_backup(make_job(job_name, storage, LABEL_KEY, job_name).id)
+    assert record.status == "success", record.error_message
+
+    env.write_volume(empty, {"later.txt": "x"})
+    run_restore(record.id)
+    assert env.read_volume(empty) == {} and env.read_volume(full) == {"keep.txt": "x"}
+    session = SessionLocal()
+    last = session.query(LogEntry).filter_by(job_name=job_name).order_by(LogEntry.id.desc()).first()
+    session.close()
+    assert last.level == "success", last.message
+
+
 def test_restore_does_not_import_over_a_volume_it_could_not_empty(
     env, make_storage, make_job, localfs_config, db
 ):

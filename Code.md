@@ -179,7 +179,7 @@ The most important service. Orchestrates the full backup lifecycle in a backgrou
 9. Send notifications.
 10. Apply the retention policy (delete old backups).
 
-Restore is the reverse: download the archive from storage, extract it, import each volume directory back into Docker, restart containers.
+Restore is the reverse: download the archive from storage, check and split it per volume, stop the containers, import each volume back into Docker, restart containers.
 
 **Important:** if a backup fails after containers have been stopped, those containers are **not** automatically restarted. They must be restarted manually. This is noted in the error log.
 

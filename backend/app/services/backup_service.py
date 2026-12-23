@@ -1010,12 +1010,7 @@ class BackupService:
 
             if new_target:
                 # Containers using the original volumes are left alone.
-                def _prepare_new_volumes(split) -> None:
-                    missing = [src for src in volume_map if src not in split.volumes]
-                    if missing:
-                        raise RuntimeError(
-                            "The archive does not contain volume(s): " + ", ".join(missing)
-                        )
+                def _prepare_new_volumes() -> None:
                     # Checked again here, under the concurrency slot, in case a
                     # volume of that name appeared since the request.
                     for dest in volume_map.values():
@@ -1046,6 +1041,7 @@ class BackupService:
                 failed = self._import_archive(
                     db, task, job_name, local_archive,
                     wanted=set(volume_map),
+                    recorded=set(_json_list(record.volumes_backed_up)),
                     dest_for=volume_map.__getitem__,
                     unexpected_message="Not restoring volume(s) not selected for this restore",
                     before_import=_prepare_new_volumes,
@@ -1082,54 +1078,59 @@ class BackupService:
                     notification_service.notify_event("success", job_name, msg)
                 return
 
-            # 2. Stop containers
-            self._set_stage(db, task, "Stopping containers")
-            label_key, label_value = label
-            # Every lookup is strict: a Docker error must abort the restore
-            # here, before anything is stopped or written, rather than read
-            # as "no containers" and overwrite a volume still in use.
-            try:
-                containers = docker_service.find_containers_by_label(
-                    label_key, label_value, strict=True
-                )
-                running = {c["id"]: c["name"] for c in containers if c["status"] == "running"}
-                # Also the containers this backup stopped, by name: they used these
-                # volumes then, and still may if their label has changed since.
+            # 2. Stop containers, once the archive has been checked: a bad or
+            # incomplete one is refused while the application still runs.
+            def _stop_containers() -> None:
+                nonlocal stopped, stopped_names
+                self._set_stage(db, task, "Stopping containers")
+                label_key, label_value = label
+                # Every lookup is strict: a Docker error must abort the restore
+                # here, before anything is stopped or written, rather than read
+                # as "no containers" and overwrite a volume still in use.
                 try:
-                    recorded_names = set(json.loads(record.containers_stopped or "[]"))
-                except (json.JSONDecodeError, TypeError):
-                    recorded_names = set()
-                if recorded_names:
-                    # all=False: only running containers, and not served from the
-                    # list cache, so the status is current.
-                    for c in docker_service.list_containers(all=False, strict=True):
-                        if c["name"] in recorded_names and c["id"] not in running:
-                            running[c["id"]] = c["name"]
-                # And any running container that mounts a volume about to be
-                # overwritten, labelled or not.
-                for vol in sorted(expected):
-                    for c in docker_service.running_containers_using_volume(vol):
-                        if c["id"] not in running:
-                            running[c["id"]] = c["name"]
-            except Exception as exc:
-                raise RuntimeError(
-                    "Could not check which containers use the volumes, so nothing "
-                    f"was stopped or restored: {exc}"
-                ) from exc
-            # Recorded before stopping (and required: it raises rather than
-            # stop anything unrecorded), so a killed worker's containers are
-            # known to the parent and at startup.
-            stopped_names = sorted(running.values())
-            self._set_task(db, task, containers_stopped=json.dumps(stopped_names))
-            stopped = docker_service.stop_containers(list(running))
+                    containers = docker_service.find_containers_by_label(
+                        label_key, label_value, strict=True
+                    )
+                    running = {c["id"]: c["name"] for c in containers if c["status"] == "running"}
+                    # Also the containers this backup stopped, by name: they used these
+                    # volumes then, and still may if their label has changed since.
+                    try:
+                        recorded_names = set(json.loads(record.containers_stopped or "[]"))
+                    except (json.JSONDecodeError, TypeError):
+                        recorded_names = set()
+                    if recorded_names:
+                        # all=False: only running containers, and not served from the
+                        # list cache, so the status is current.
+                        for c in docker_service.list_containers(all=False, strict=True):
+                            if c["name"] in recorded_names and c["id"] not in running:
+                                running[c["id"]] = c["name"]
+                    # And any running container that mounts a volume about to be
+                    # overwritten, labelled or not.
+                    for vol in sorted(expected):
+                        for c in docker_service.running_containers_using_volume(vol):
+                            if c["id"] not in running:
+                                running[c["id"]] = c["name"]
+                except Exception as exc:
+                    raise RuntimeError(
+                        "Could not check which containers use the volumes, so nothing "
+                        f"was stopped or restored: {exc}"
+                    ) from exc
+                # Recorded before stopping (and required: it raises rather than
+                # stop anything unrecorded), so a killed worker's containers are
+                # known to the parent and at startup.
+                stopped_names = sorted(running.values())
+                self._set_task(db, task, containers_stopped=json.dumps(stopped_names))
+                stopped = docker_service.stop_containers(list(running))
 
             # 3. Split the archive per volume and import via helper containers,
             # scoped to the record's volume list (checked non-empty above).
             failed_volumes = self._import_archive(
                 db, task, job_name, local_archive,
                 wanted=expected,
+                recorded=expected,
                 dest_for=lambda v: v,
                 unexpected_message="Skipping volume(s) not listed in this backup record",
+                before_import=_stop_containers,
                 owner=owner,
                 progress=progress,
             )
@@ -1279,16 +1280,18 @@ class BackupService:
 
     def _import_archive(
         self, db, task, job_name: str, local_archive: Path, *,
-        wanted: set[str] | None, dest_for, unexpected_message: str, before_import=None,
+        wanted: set[str], recorded: set[str], dest_for, unexpected_message: str, before_import=None,
         owner: str | None = None, progress: dict | None = None,
     ) -> list[str]:
         """Split *local_archive* per volume and import each into ``dest_for(volume)``.
 
-        The whole archive is checked before any volume is touched, then
-        *before_import* (if given) runs with the split result. The volumes about
-        to be written are saved on the task (and in *progress*) before the
-        first import; a failure to save that aborts before anything is
-        written. Returns the archive volume names whose import failed.
+        The whole archive is checked before any volume is touched, and refused
+        if one of *wanted* is not in it (*recorded*: the volumes the record
+        lists as saved). Then *before_import* (if given) runs.
+        The volumes about to be written are saved on the task (and in
+        *progress*) before the first import; a failure to save that aborts
+        before anything is written. Returns the archive volume names whose
+        import failed.
         """
         import tempfile
 
@@ -1319,8 +1322,25 @@ class BackupService:
             if not split.volumes:
                 raise RuntimeError("Archive contains no volumes matching this backup record")
 
+            # A volume with no entry at all must not pass as restored. Archives
+            # normally hold every volume's top directory, even of an empty
+            # volume, so there it was never saved. Podman's export leaves that
+            # directory out for every volume: in an archive without a single
+            # one, a volume the record lists as saved was empty.
+            missing = sorted(wanted - split.volumes.keys())
+            if missing and not split.roots and recorded.issuperset(missing):
+                for vol_name in missing:
+                    split.volumes[vol_name] = os.path.join(work_dir, f"{vol_name}.tar")
+                    tarfile.open(split.volumes[vol_name], "w").close()
+            elif missing:
+                raise RuntimeError(
+                    f"The archive does not contain volume(s): {', '.join(missing)}. "
+                    f"What it does contain ({', '.join(sorted(split.volumes))}) can be "
+                    "restored into new volumes"
+                )
+
             if before_import is not None:
-                before_import(split)
+                before_import()
 
             touched = [dest_for(v) for v in split.volumes]
             self._set_task(db, task, volumes_touched=json.dumps(touched))

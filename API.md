@@ -552,8 +552,9 @@ A restore to the original volumes stops the containers matching the job's label
 containers the backup itself stopped (`containers_stopped`), and any other
 running container that mounts one of the record's volumes, labelled or not; it
 restarts exactly those afterwards. If Docker returns an error while these are
-looked up, the restore ends as `error` before any container is stopped or any
-volume written. A restore to new volumes creates them (labelled
+looked up, the archive is damaged, or one of the record's volumes is not in it,
+the restore ends as `error` before any container is stopped or any volume
+written. A restore to new volumes creates them (labelled
 `dvbm.restored-from-backup=<backup id>` and `dvbm.restore-task=<restore id>`),
 imports into them, and removes any it created if the restore fails. Only volumes
 carrying that restore's own `dvbm.restore-task` label are ever removed; any it

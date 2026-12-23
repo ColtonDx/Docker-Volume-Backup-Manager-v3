@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tarfile
 import threading
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -206,6 +207,21 @@ def test_restore_of_deleted_job_record_uses_record_storage(client, seeded):
     )]
 
 
+def _fake_download(storage_type, config, remote_path, local_path):
+    """An archive holding the volumes of the record stored at *remote_path*."""
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    db = SessionLocal()
+    volumes = db.query(BackupRecord).filter_by(storage_path=remote_path).first().volumes_backed_up
+    db.close()
+    with tarfile.open(local_path, "w:gz") as tar:
+        for name in json.loads(volumes):
+            root = tarfile.TarInfo(name)
+            root.type = tarfile.DIRTYPE
+            tar.addfile(root)
+
+
 def test_restore_of_deleted_job_uses_stored_custom_label(client, seeded):
     """With the job gone, the restore stops containers by the label stored on
     the record, not by a guess from the job name."""
@@ -219,7 +235,7 @@ def test_restore_of_deleted_job_uses_stored_custom_label(client, seeded):
         looked_up.append((key, value))
         raise RuntimeError("stop here")
 
-    with patch("app.services.storage_service.storage_service.download"), \
+    with patch("app.services.storage_service.storage_service.download", _fake_download), \
          patch("app.services.docker_service.docker_service.find_containers_by_label", fake_find), \
          patch("app.services.docker_service.docker_service.stop_containers") as stop, \
          patch("app.services.notification_service.notification_service.notify_event"):
@@ -255,7 +271,7 @@ def test_restore_after_label_change_and_delete_uses_current_label(client, seeded
         looked_up.append((key, value))
         raise RuntimeError("stop here")
 
-    with patch("app.services.storage_service.storage_service.download"), \
+    with patch("app.services.storage_service.storage_service.download", _fake_download), \
          patch("app.services.docker_service.docker_service.find_containers_by_label", fake_find), \
          patch("app.services.notification_service.notification_service.notify_event"):
         backup_service._run_restore(seeded["record_ids"][0])
@@ -284,9 +300,10 @@ def test_restore_also_stops_recorded_containers(client, seeded):
         {"id": "bb", "name": "app-b", "status": "running"},
         {"id": "zz", "name": "unrelated", "status": "running"},
     ]
-    with patch("app.services.storage_service.storage_service.download"), \
+    with patch("app.services.storage_service.storage_service.download", _fake_download), \
          patch("app.services.docker_service.docker_service.find_containers_by_label",
                return_value=by_label), \
+         patch("app.services.docker_service.docker_service.import_volume", return_value=True), \
          patch("app.services.docker_service.docker_service.list_containers",
                return_value=running) as list_containers, \
          patch("app.services.docker_service.docker_service.running_containers_using_volume",
@@ -295,7 +312,6 @@ def test_restore_also_stops_recorded_containers(client, seeded):
                side_effect=lambda ids: list(ids)) as stop, \
          patch("app.services.docker_service.docker_service.start_containers") as start, \
          patch("app.services.notification_service.notification_service.notify_event"):
-        # No archive was downloaded, so the restore fails after stopping.
         backup_service._run_restore(rid)
 
     list_containers.assert_called_once_with(all=False, strict=True)
