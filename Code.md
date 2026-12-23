@@ -172,16 +172,16 @@ The most important service. Orchestrates the full backup lifecycle in a backgrou
 2. Collect all distinct volumes from those containers.
 3. Stop the running containers.
 4. Export each volume into a temporary directory using a helper Docker container.
-5. Create a `.tar.gz` archive of all volumes.
-6. Upload the archive to the configured storage backend.
-7. Restart the stopped containers.
+5. Restart the stopped containers.
+6. Create a `.tar.gz` archive of all volumes.
+7. Upload the archive to the configured storage backend.
 8. Write a `BackupRecord` to the database with status, size, duration.
 9. Send notifications.
 10. Apply the retention policy (delete old backups).
 
 Restore is the reverse: download the archive from storage, check and split it per volume, stop the containers, import each volume back into Docker, restart containers.
 
-**Important:** if a backup fails after containers have been stopped, those containers are **not** automatically restarted. They must be restarted manually. This is noted in the error log.
+If a backup fails or its worker is killed before step 5, the containers it stopped are started again: by the worker itself, by the parent process after a timeout, or at the next application start. After step 5 (recorded by saving `volumes_backed_up`) none of these starts anything.
 
 ### `docker_service.py`
 
@@ -279,7 +279,6 @@ Everything ends up in one image. There is no nginx or separate static file serve
 
 ## Known limitations and things to be aware of
 
-- **Containers are not auto-restarted on backup failure.** If a backup fails after the stop step, containers stay down. Check the Logs page and restart manually.
 - **Single-user only.** There is one password for the entire application; there is no per-user access control.
 - **SQLite is not suitable for concurrent writes at scale**, but for a single-container backup manager this is not a concern in practice.
 - **The rclone config (if used) is stored in the database** as plaintext and written to disk at startup. Enabling `DB_ENCRYPTION_KEY` encrypts the database copy; the on-disk file at `/root/.config/rclone/rclone.conf` is not additionally encrypted (this is standard rclone behaviour).

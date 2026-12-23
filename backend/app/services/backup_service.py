@@ -4,9 +4,9 @@ Orchestrates the full backup/restore lifecycle:
  1. Find containers with matching label
  2. Collect their volume info
  3. Stop containers
- 4. Create tar.gz archive of volumes
- 5. Upload to storage backend
- 6. Restart containers
+ 4. Export the volumes, then start the containers again
+ 5. Create tar.gz archive of volumes
+ 6. Upload to storage backend
  7. Record result + write log
  8. Send notifications
 """
@@ -109,7 +109,7 @@ RESTORE_NO_VOLUMES_MESSAGE = (
 )
 
 # Waits between attempts to read an uploaded archive's size. Short, and given up
-# after VERIFY_RETRY_SECONDS, because the containers are stopped meanwhile.
+# after VERIFY_RETRY_SECONDS, because other jobs wait for this one meanwhile.
 VERIFY_RETRY_DELAYS = (2, 5)
 VERIFY_RETRY_SECONDS = 60
 
@@ -511,13 +511,15 @@ class BackupService:
         try:
             record = db.get(BackupRecord, record_id)
             if record is not None and record.status == "running":
+                names = self._containers_left_stopped(record)
+                record.volumes_backed_up = None
                 record.status = "error"
                 record.error_message = message
                 record.completed_at = datetime.now(timezone.utc)
                 db.commit()
                 job_name = record.display_job_name or f"record-{record_id}"
                 if restart_containers:
-                    self._restart_recorded_containers(record, job_name)
+                    self._restart_recorded_containers(names, job_name)
                 notification_service.notify_event("failure", job_name, message)
         except Exception as exc:
             logger.error("Failed to mark incomplete job: %s", exc)
@@ -525,7 +527,16 @@ class BackupService:
             db.close()
 
     @staticmethod
-    def _restart_recorded_containers(record, job_name: str) -> None:
+    def _containers_left_stopped(record) -> list[str]:
+        """Containers a backup that never finished may have left stopped.
+
+        None once its volume list is saved: the worker has started them again
+        by then, so one found stopped was stopped by the user.
+        """
+        return _json_list(record.containers_stopped) if record.volumes_backed_up is None else []
+
+    @staticmethod
+    def _restart_recorded_containers(names: list[str], job_name: str) -> None:
         """Start the containers a killed worker had stopped.
 
         The worker runs in a separate process so it can be forcibly terminated
@@ -535,10 +546,6 @@ class BackupService:
         """
         from app.services.docker_service import docker_service
 
-        try:
-            names = json.loads(record.containers_stopped or "[]")
-        except (json.JSONDecodeError, TypeError):
-            names = []
         if not names:
             return
         try:
@@ -636,7 +643,7 @@ class BackupService:
                 f"Stopped {len(stopped)} container(s): {', '.join(stopped_names)}"
             )
 
-            # 4. Export volumes via helper containers and create tar.gz
+            # 4. Export volumes via helper containers
             temp_dir = settings.BACKUP_TEMP_DIR
             temp_dir.mkdir(parents=True, exist_ok=True)
             archive_path = temp_dir / archive_file
@@ -671,12 +678,25 @@ class BackupService:
                             f"Could not export volume {vol['name']}", reason,
                         )
 
+                # The data is staged, so the application can run again while the
+                # archive is built and uploaded. Saving the volume list (in the
+                # same commit as the log entry) tells recovery after a kill that
+                # this was done: see _containers_left_stopped.
+                docker_service.start_containers(stopped)
+                stopped = []
+                record.volumes_backed_up = json.dumps(exported_volumes)
+                self._log(
+                    db, "info", job.name,
+                    f"Restarted {len(stopped_names)} container(s)"
+                )
+
                 if not exported_volumes:
                     raise RuntimeError(
                         "No volumes could be exported "
                         f"({len(failed_volumes)} failed) — refusing to record an empty backup"
                     )
 
+                # 5. Create the archive
                 with tarfile.open(
                     str(archive_path), "w:gz", compresslevel=_compress_level(db)
                 ) as tar:
@@ -688,14 +708,14 @@ class BackupService:
 
             archive_size = archive_path.stat().st_size if archive_path.exists() else 0
 
-            # 5. Upload to storage
+            # 6. Upload to storage
             storage = job.storage
             storage_config = json.loads(storage.config_json or "{}")
             remote_path = storage_service.upload(
                 storage.type, storage_config, str(archive_path), archive_file
             )
 
-            # 5b. Verify the uploaded object exists and matches the local size.
+            # 6b. Verify the uploaded object exists and matches the local size.
             # Without this a truncated transfer is still recorded as success.
             unverified: str | None = None
             if _verify_backups_enabled(db):
@@ -703,14 +723,6 @@ class BackupService:
                     db, job.name, storage.type, storage_config,
                     remote_path, archive_size,
                 )
-
-            # 6. Restart containers
-            docker_service.start_containers(stopped)
-            stopped = []
-            self._log(
-                db, "info", job.name,
-                f"Restarted {len(stopped_names)} container(s)"
-            )
 
             # 7. Update record
             duration = time.time() - start_time
@@ -798,6 +810,7 @@ class BackupService:
 
             try:
                 if record is not None:
+                    record.volumes_backed_up = None
                     record.status = "error"
                     record.error_message = str(exc)
                     record.completed_at = datetime.now(timezone.utc)
@@ -1470,10 +1483,10 @@ class BackupService:
                             " Scheduled backups and retention are paused for job(s) "
                             f"{', '.join(paused)} until they are marked as fixed."
                         )
-                elif _json_list(task.containers_stopped):
+                elif names := _json_list(task.containers_stopped):
                     # Nothing was written: the data is intact, so the
                     # application can come back.
-                    self._restart_recorded_containers(task, job_name)
+                    self._restart_recorded_containers(names, job_name)
                     message += (
                         " No volume had been written to, so the data is unchanged and "
                         "the stopped containers were started again."

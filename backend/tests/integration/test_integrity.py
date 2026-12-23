@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
+from .harness import wait_for
 from .test_backup_restore import LABEL_KEY, run_backup, run_restore
 
 pytestmark = pytest.mark.integration
@@ -403,6 +404,44 @@ def test_terminated_worker_still_restarts_containers(
     assert env.container_status(container) == "running", (
         "containers were left stopped after the worker process was terminated"
     )
+
+
+def test_timeout_during_the_upload_does_not_start_containers_again(env, make_storage, make_job, db):
+    """The real worker process, killed while its upload hangs: the containers
+    are running by then, and one the user stopped meanwhile stays stopped."""
+    import socket
+    import threading
+
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    job_name = f"hung-{env.run_id}"
+    vol = env.create_volume("hung-vol", {"f.txt": "data"})
+    container = env.create_workload("hung-app", volumes={vol: "/data"}, labels={LABEL_KEY: job_name})
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # an FTP server that never answers
+        storage = make_storage(f"hung-store-{env.run_id}", "ftp", {
+            "host": "127.0.0.1", "port": silent.getsockname()[1], "username": "u", "password": "p",
+            "path": "/",
+        })
+        job = make_job(job_name, storage, LABEL_KEY, job_name, timeout_seconds=20)
+        run = threading.Thread(target=backup_service._run_with_timeout, args=(job.id, "backup"))
+        run.start()
+
+        def exported():
+            db.expire_all()
+            record = db.query(BackupRecord).filter_by(job_id=job.id).one_or_none()
+            return record is not None and record.volumes_backed_up
+
+        wait_for(exported, timeout=19, interval=0.1, what="the volumes to be exported")
+        assert env.container_status(container) == "running"
+        container.stop(timeout=10)
+        run.join(40)
+
+    db.expire_all()
+    record = db.query(BackupRecord).filter_by(job_id=job.id).one()
+    assert record.status == "error" and "timed out" in record.error_message
+    assert json.loads(record.containers_stopped) == [container.name]
+    assert env.container_status(container) == "exited"
 
 
 def test_killed_worker_record_is_found_after_job_delete(

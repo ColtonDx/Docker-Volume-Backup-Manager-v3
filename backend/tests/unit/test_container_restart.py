@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tarfile
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +15,7 @@ class _Docker:
 
     def __init__(self):
         self.status = {"app": "running", "extra": "exited"}
+        self.starts = []
 
     def list_containers(self, *a, **k):
         return [{"id": n, "name": n, "status": s} for n, s in self.status.items()]
@@ -28,6 +31,7 @@ class _Docker:
         return stopped
 
     def start_containers(self, ids):
+        self.starts.extend(ids)
         self.status.update(dict.fromkeys(ids, "running"))
         return list(ids)
 
@@ -113,3 +117,64 @@ def test_record_drops_a_container_that_stopped_on_its_own_first(job_id):
     record = db.query(BackupRecord).filter(BackupRecord.job_id == job_id).one()
     assert json.loads(record.containers_stopped) == []
     db.close()
+
+
+class _ExportingDocker(_Docker):
+    """Exports a volume with nothing but its top directory, while "app" is stopped."""
+
+    def export_volume(self, name, dest_dir, owner=None):
+        assert self.status["app"] == "exited"
+        path = os.path.join(dest_dir, f"{name}.tar")
+        with tarfile.open(path, "w") as tar:
+            root = tarfile.TarInfo(".")
+            root.type = tarfile.DIRTYPE
+            tar.addfile(root)
+        return path
+
+
+@pytest.mark.parametrize("ending", ["success", "upload error", "killed: startup", "killed: timeout"])
+def test_containers_run_during_the_upload_and_are_started_once(job_id, ending):
+    """The user stops "app" during the upload: however the backup ends, it stays stopped."""
+    import app.main as main_module
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    docker = _ExportingDocker()
+    during_upload = []
+
+    def upload(storage_type, config, local_path, name):
+        during_upload.append(dict(docker.status))
+        docker.status["app"] = "exited"
+        if ending == "upload error":
+            raise RuntimeError("no upload")
+        if ending.startswith("killed"):
+            raise _Killed
+        return f"/store/{name}"
+
+    with patch("app.services.docker_service.docker_service", docker), \
+         patch("app.services.storage_service.storage_service.upload", upload), \
+         patch.object(backup_service, "_verify_upload", return_value=None), \
+         patch("app.services.notification_service.notification_service.notify_event"):
+        try:
+            backup_service._run_backup(job_id)
+        except _Killed:
+            db = SessionLocal()
+            record_id = db.query(BackupRecord).filter(BackupRecord.job_id == job_id).one().id
+            db.close()
+            if ending == "killed: startup":
+                main_module._recover_interrupted_jobs()
+            else:
+                backup_service._mark_backup_incomplete(record_id, "Job timed out after 1s")
+
+    assert during_upload == [{"app": "running", "extra": "exited"}]
+    assert docker.starts == ["app"]
+    assert docker.status == {"app": "exited", "extra": "exited"}
+    db = SessionLocal()
+    record = db.query(BackupRecord).filter(BackupRecord.job_id == job_id).one()
+    db.close()
+    assert json.loads(record.containers_stopped) == ["app"]
+    if ending == "success":
+        assert record.status == "success" and json.loads(record.volumes_backed_up) == ["db"]
+    else:
+        assert record.status == "error" and record.volumes_backed_up is None

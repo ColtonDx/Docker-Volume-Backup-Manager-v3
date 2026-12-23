@@ -1,6 +1,6 @@
 # Docker Volume Backup Manager v3
 
-A self-hosted web app for backing up Docker container volumes. It stops the target containers, archives their volumes into a `.tar.gz`, uploads the archive to your chosen storage backend, restarts the containers, and records the result. Everything is configured through a browser UI. The whole thing runs as a single Docker container.
+A self-hosted web app for backing up Docker container volumes. It stops the target containers, exports their volumes, restarts the containers, uploads the volumes as a `.tar.gz` archive to your chosen storage backend, and records the result. Everything is configured through a browser UI. The whole thing runs as a single Docker container.
 
 ---
 
@@ -39,14 +39,14 @@ A self-hosted web app for backing up Docker container volumes. It stops the targ
    - Finds all containers with that label.
    - Collects the named volumes attached to those containers.
    - Stops the running containers.
-   - Exports each volume using a temporary Alpine helper container and bundles everything into a `.tar.gz` archive.
-   - Uploads the archive to the configured storage backend.
+   - Exports each volume using a temporary Alpine helper container.
    - Restarts the containers.
+   - Bundles everything into a `.tar.gz` archive and uploads it to the configured storage backend.
    - Records the result (size, duration, status) in the database.
    - Runs the retention policy if one is configured.
    - Sends notifications if any channels are subscribed to the outcome.
 
-If a backup fails after containers have already been stopped, the containers are **not** automatically restarted. They will need to be started manually, or they will start again on the next scheduled backup run.
+The containers are only down while their volumes are exported. If a backup fails, times out or is interrupted by an application restart during that time, the containers it stopped are started again. Containers that were already stopped before the backup stay stopped.
 
 ---
 
@@ -300,9 +300,9 @@ A backup job defines what gets backed up and where. Each job has:
 2. Collect the named Docker volumes attached to those containers. Duplicate volumes are deduplicated.
 3. Stop any containers that are currently running.
 4. For each volume, spin up a temporary `alpine` container with the volume mounted, tar the contents into a staging directory, and remove the helper container.
-5. Bundle all exported volume directories into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
-6. Upload the archive to the configured storage backend.
-7. Restart the containers that were stopped.
+5. Restart the containers that were stopped.
+6. Bundle all exported volumes into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
+7. Upload the archive to the configured storage backend.
 8. Write a record to the database with size, duration, file path, and status.
 9. Delete the archive from the staging directory.
 10. Apply the retention policy if one is set.
@@ -524,9 +524,9 @@ A backup job defines what gets backed up and where. Each job has:
 2. Collect the named Docker volumes attached to those containers. Duplicate volumes are deduplicated.
 3. Stop any containers that are currently running.
 4. For each volume, spin up a temporary `alpine` container with the volume mounted, tar the contents into a staging directory, and remove the helper container.
-5. Bundle all exported volume directories into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
-6. Upload the archive to the configured storage backend.
-7. Restart the containers that were stopped.
+5. Restart the containers that were stopped.
+6. Bundle all exported volumes into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
+7. Upload the archive to the configured storage backend.
 8. Write a record to the database with size, duration, file path, and status.
 9. Delete the archive from the staging directory.
 10. Apply the retention policy if one is set.
