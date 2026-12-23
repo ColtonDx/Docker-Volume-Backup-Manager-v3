@@ -87,7 +87,9 @@ export const deleteSchedule = (id: number) => api.delete<void>(`/schedules/${id}
 export const fetchStorages = () => api.get<StorageBackend[]>("/storages");
 export const fetchStorage = (id: number) => api.get<StorageBackend>(`/storages/${id}`);
 export const createStorage = (data: StorageBackendCreate) => api.post<StorageBackend>("/storages", data);
-export const updateStorage = (id: number, data: StorageBackendUpdate) => api.put<StorageBackend>(`/storages/${id}`, data);
+/** `force` confirms a change of location while backups are recorded on the storage (otherwise 409). */
+export const updateStorage = (id: number, data: StorageBackendUpdate, force = false) =>
+  api.put<StorageBackend>(`/storages/${id}${force ? "?force=true" : ""}`, data);
 export const deleteStorage = (id: number, force = false) =>
   api.delete<void>(`/storages/${id}${force ? "?force=true" : ""}`);
 export const testStorage = (id: number) => api.post<TestResponse>(`/storages/${id}/test`);

@@ -9,6 +9,12 @@ describe("storageBackupConflictCount", () => {
     expect(err.message).toBe("held");
   });
 
+  it("tells a refused change of location from a refused delete", () => {
+    const err = new ApiError(409, { code: "storage_location_changed", backup_count: 2, message: "moved" });
+    expect(storageBackupConflictCount(err, "storage_location_changed")).toBe(2);
+    expect(storageBackupConflictCount(err)).toBeNull();
+  });
+
   it("ignores other conflicts and errors", () => {
     expect(storageBackupConflictCount(new ApiError(409, "used by 1 job(s): web"))).toBeNull();
     expect(storageBackupConflictCount(new ApiError(500, { code: "storage_has_backups", backup_count: 1 }))).toBeNull();

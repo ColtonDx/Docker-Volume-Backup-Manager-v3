@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { fetchStorages, createStorage, updateStorage, deleteStorage, testStorage, fetchRcloneRemotes } from "@/api";
 import { storageBackupConflictCount } from "@/lib/storageDelete";
-import type { StorageBackend, StorageBackendConfig } from "@/api/types";
+import type { StorageBackend, StorageBackendConfig, StorageBackendUpdate } from "@/api/types";
 
 const typeIcons: Record<string, typeof FolderOpen> = {
   localfs: FolderOpen,
@@ -57,6 +57,8 @@ export default function Storages() {
   const [deleteId, setDeleteId] = useState<number | null>(null);
   // Set when a delete was refused because restorable backups are stored there.
   const [forceDelete, setForceDelete] = useState<{ id: number; count: number } | null>(null);
+  // Set when a save was refused because it moves the storage away from its backups.
+  const [confirmMove, setConfirmMove] = useState<{ id: number; data: StorageBackendUpdate; count: number } | null>(null);
   const [editing, setEditing] = useState<StorageBackend | null>(null);
   const [form, setForm] = useState({ name: "", type: "localfs", config: defaultConfig("localfs") });
 
@@ -75,9 +77,13 @@ export default function Storages() {
     onError: (err: Error) => toast.error(err.message),
   });
   const updateMut = useMutation({
-    mutationFn: (id: number) => updateStorage(id, { name: form.name, type: form.type, config: form.config }),
+    mutationFn: ({ id, data, force }: { id: number; data: StorageBackendUpdate; force: boolean }) => updateStorage(id, data, force),
     onSuccess: () => { toast.success("Storage updated"); invalidate(); },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: Error, { id, data }) => {
+      const count = storageBackupConflictCount(err, "storage_location_changed");
+      if (count !== null) setConfirmMove({ id, data, count });
+      else toast.error(err.message);
+    },
   });
   const deleteMut = useMutation({
     mutationFn: ({ id, force }: { id: number; force: boolean }) => deleteStorage(id, force),
@@ -113,7 +119,7 @@ export default function Storages() {
   };
   const handleSave = () => {
     if (!form.name) return;
-    if (editing) updateMut.mutate(editing.id);
+    if (editing) updateMut.mutate({ id: editing.id, data: { name: form.name, type: form.type, config: form.config }, force: false });
     else createMut.mutate();
     setDialogOpen(false);
   };
@@ -294,6 +300,21 @@ export default function Storages() {
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={() => { if (deleteId) { deleteMut.mutate({ id: deleteId, force: false }); setDeleteId(null); } }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmMove !== null} onOpenChange={(open) => !open && setConfirmMove(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Are the Backups at the New Location Too?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This storage has {confirmMove?.count} recorded backup{confirmMove?.count === 1 ? "" : "s"}, and DVBM will look for {confirmMove?.count === 1 ? "it" : "them"} at the new location from now on. Anything that is only at the old location can no longer be restored or deleted from DVBM. To send just new backups somewhere else, cancel and add a new storage instead.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { if (confirmMove) updateMut.mutate({ ...confirmMove, force: true }); }}>They Are There Too, Save</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
