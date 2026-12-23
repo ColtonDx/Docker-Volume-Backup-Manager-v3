@@ -14,7 +14,7 @@ import uuid
 import pytest
 
 from .harness import (
-    MINIO_IMAGE,
+    S3_IMAGE,
     SFTP_IMAGE,
     TestEnv,
     WORKLOAD_IMAGE,
@@ -156,8 +156,8 @@ def unique_label(env):
 # ----------------------------------------------------------------------
 # Storage backends
 #
-# Session-scoped because starting MinIO and SFTP is the slow part; the tests
-# that use them write to distinct keys/paths so sharing is safe.
+# Session-scoped because starting the S3 and SFTP servers is the slow part; the
+# tests that use them write to distinct keys/paths so sharing is safe.
 # ----------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
@@ -174,12 +174,11 @@ def shared_env(docker_client, run_id, tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def minio_config(shared_env, docker_client):
-    try:
-        ensure_images(docker_client, [MINIO_IMAGE])
-        return shared_env.start_minio()
-    except Exception as exc:
-        pytest.skip(f"Could not start MinIO: {exc}")
+def s3_config(shared_env, docker_client):
+    # Not skipped on failure: with Docker there, a server that cannot be pulled
+    # or started would silently drop the S3 and rclone coverage.
+    ensure_images(docker_client, [S3_IMAGE])
+    return shared_env.start_s3()
 
 
 @pytest.fixture(scope="session")
@@ -192,11 +191,11 @@ def sftp_config(shared_env, docker_client):
 
 
 @pytest.fixture(scope="session")
-def rclone_config(shared_env, minio_config, app_env):
+def rclone_config(shared_env, s3_config, app_env):
     if not rclone_available():
         pytest.skip("rclone binary not found on PATH")
 
-    config_path, storage_config = shared_env.write_rclone_config(minio_config)
+    config_path, storage_config = shared_env.write_rclone_config(s3_config)
 
     from app.config import settings
 

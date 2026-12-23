@@ -946,7 +946,7 @@ pytest tests/integration   # real containers and storage backends
 pytest tests               # everything
 ```
 
-The integration suite creates disposable containers and volumes, starts a MinIO
+The integration suite creates disposable containers and volumes, starts an S3
 server and an SFTP server, and runs a full backup → wipe → restore cycle against
 each of the four storage backends, comparing the restored volume against the
 original byte for byte. It also covers container discovery, restart behaviour on

@@ -49,7 +49,7 @@ def run_restore(backup_id: int):
 
 BACKENDS = [
     pytest.param("localfs_config", "localfs", id="localfs"),
-    pytest.param("minio_config", "s3", id="s3"),
+    pytest.param("s3_config", "s3", id="s3"),
     pytest.param("sftp_config", "ftp", id="sftp"),
     pytest.param("rclone_config", "rclone", id="rclone"),
 ]

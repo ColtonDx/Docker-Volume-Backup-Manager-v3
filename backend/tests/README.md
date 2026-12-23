@@ -5,7 +5,7 @@ Two layers:
 - `unit/` — no Docker, no network. Pure logic: validators, redaction, retention
   arithmetic, tar safety. Runs in about a second.
 - `integration/` — spins up real Docker containers, volumes and storage services
-  (MinIO, SFTP) and exercises backup and restore end to end against them.
+  (an S3 server, SFTP) and exercises backup and restore end to end against them.
 
 ## Running
 
@@ -42,7 +42,7 @@ Everything is namespaced with a per-run id and torn down afterwards, including
 on failure:
 
 - Docker volumes named `dvbmtest-<runid>-*`
-- Containers named `dvbmtest-<runid>-*` (busybox workloads, MinIO, SFTP)
+- Containers named `dvbmtest-<runid>-*` (busybox workloads, S3, SFTP)
 - A temporary directory holding the SQLite database, staging area and
   local-filesystem backup target
 
@@ -101,12 +101,13 @@ asserts the behaviour directly so the protection is covered on any interpreter.
 | Backend | Needs |
 |---|---|
 | `localfs` | nothing |
-| `s3` | MinIO image (`minio/minio`), pulled automatically |
+| `s3` | Versity S3 Gateway image (`versity/versitygw`, pinned in `harness.py`), pulled automatically |
 | `ftp` (SFTP mode) | `atmoz/sftp` image, pulled automatically |
-| `rclone` | an `rclone` binary on PATH; the suite writes its own config |
+| `rclone` | an `rclone` binary on PATH and the S3 server; the suite writes its own config |
 
-Backends whose prerequisites are missing are skipped individually rather than
-failing the run.
+With Docker available, an S3 server that cannot be pulled or started fails the
+S3 and rclone tests. The rclone tests are skipped without an `rclone` binary,
+and the SFTP tests if that server cannot be started.
 
 ## Notes for anyone extending this
 

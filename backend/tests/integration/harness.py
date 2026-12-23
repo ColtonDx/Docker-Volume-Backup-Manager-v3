@@ -23,12 +23,12 @@ import docker
 PREFIX = "dvbmtest"
 
 WORKLOAD_IMAGE = "busybox:1.36"
-MINIO_IMAGE = "minio/minio:latest"
+S3_IMAGE = "versity/versitygw:v1.12.0"
 SFTP_IMAGE = "atmoz/sftp:alpine"
 
-MINIO_USER = "dvbmtestaccess"
-MINIO_PASSWORD = "dvbmtestsecret"
-MINIO_BUCKET = "backups"
+S3_ACCESS_KEY = "dvbmtestaccess"
+S3_SECRET_KEY = "dvbmtestsecret"
+S3_BUCKET = "backups"
 
 SFTP_USER = "dvbmtest"
 SFTP_PASSWORD = "dvbmtestpw"
@@ -187,18 +187,18 @@ class TestEnv:
     # Storage services
     # ------------------------------------------------------------------
 
-    def start_minio(self) -> dict:
-        """Start MinIO and create the test bucket. Returns an s3 storage config."""
+    def start_s3(self) -> dict:
+        """Start an S3 server and create the test bucket. Returns an s3 storage config."""
         port = free_port()
         container = self.client.containers.run(
-            MINIO_IMAGE,
-            command=["server", "/data", "--address", ":9000"],
-            name=self.name("minio"),
+            S3_IMAGE,
+            command=["posix", "/srv"],
+            name=self.name("s3"),
             environment={
-                "MINIO_ROOT_USER": MINIO_USER,
-                "MINIO_ROOT_PASSWORD": MINIO_PASSWORD,
+                "ROOT_ACCESS_KEY": S3_ACCESS_KEY,
+                "ROOT_SECRET_KEY": S3_SECRET_KEY,
             },
-            ports={"9000/tcp": ("127.0.0.1", port)},
+            ports={"7070/tcp": ("127.0.0.1", port)},
             detach=True,
         )
         self._containers.append(container)
@@ -211,8 +211,8 @@ class TestEnv:
             s3 = boto3.client(
                 "s3",
                 endpoint_url=endpoint,
-                aws_access_key_id=MINIO_USER,
-                aws_secret_access_key=MINIO_PASSWORD,
+                aws_access_key_id=S3_ACCESS_KEY,
+                aws_secret_access_key=S3_SECRET_KEY,
                 region_name="us-east-1",
                 config=BotoConfig(
                     retries={"max_attempts": 1},
@@ -223,16 +223,16 @@ class TestEnv:
             s3.list_buckets()
             return s3
 
-        s3 = wait_for(_ready, timeout=90, what="MinIO to accept connections")
-        s3.create_bucket(Bucket=MINIO_BUCKET)
+        s3 = wait_for(_ready, timeout=90, what="the S3 server to accept connections")
+        s3.create_bucket(Bucket=S3_BUCKET)
 
         # Key names must match what StorageService._s3_client reads.
         return {
-            "bucket": MINIO_BUCKET,
+            "bucket": S3_BUCKET,
             "region": "us-east-1",
             "endpoint_url": endpoint,
-            "access_key_id": MINIO_USER,
-            "secret_access_key": MINIO_PASSWORD,
+            "access_key_id": S3_ACCESS_KEY,
+            "secret_access_key": S3_SECRET_KEY,
             "prefix": "",
         }
 
@@ -269,7 +269,7 @@ class TestEnv:
         }
 
     def write_rclone_config(self, s3_config: dict) -> tuple[str, dict]:
-        """Write an rclone config pointing at MinIO.
+        """Write an rclone config pointing at the S3 server.
 
         Returns (config path, rclone storage config).
         """
@@ -278,7 +278,7 @@ class TestEnv:
         config_path.write_text(
             f"[{remote}]\n"
             "type = s3\n"
-            "provider = Minio\n"
+            "provider = Other\n"
             "env_auth = false\n"
             f"access_key_id = {s3_config['access_key_id']}\n"
             f"secret_access_key = {s3_config['secret_access_key']}\n"
@@ -288,7 +288,7 @@ class TestEnv:
         )
         return str(config_path), {
             "remote_name": remote,
-            "path": f"{MINIO_BUCKET}/rclone",
+            "path": f"{S3_BUCKET}/rclone",
         }
 
     # ------------------------------------------------------------------
