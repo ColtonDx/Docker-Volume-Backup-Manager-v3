@@ -778,7 +778,7 @@ All API routes require a `Bearer` token in the `Authorization` header. Get a tok
 | `GET` | `/api/storages` | List all storage backends. |
 | `GET` | `/api/storages/{id}` | Get a single storage backend. |
 | `POST` | `/api/storages` | Create a storage backend. |
-| `PUT` | `/api/storages/{id}` | Update a storage backend. |
+| `PUT` | `/api/storages/{id}` | Update a storage backend. Returns `409` if backups are recorded on it and the change moves its location (type, S3 bucket or endpoint, FTP/SFTP host or port); `?force=true` confirms the archives are there too. |
 | `DELETE` | `/api/storages/{id}` | Delete a storage backend. |
 | `POST` | `/api/storages/{id}/test` | Test the connection to a storage backend. |
 | `GET` | `/api/storages/rclone/remotes` | List rclone remote names from the current rclone config. |
@@ -842,7 +842,7 @@ All API routes require a `Bearer` token in the `Authorization` header. Get a tok
 | `GET` | `/api/settings/rclone/status` | Where the rclone config comes from (`ui`, `file` or `none`), its path, remote names and modification time. Never returns file contents. |
 | `POST` | `/api/settings/reset` | Reset all settings to defaults. |
 | `GET` | `/api/settings/export` | Download all configuration as a `.zip` file. |
-| `POST` | `/api/settings/import` | Upload a previously exported `.zip` to restore configuration. An existing rclone config file is left unchanged unless `?overwrite_rclone_config=true` is passed. |
+| `POST` | `/api/settings/import` | Upload a previously exported `.zip` to restore configuration. An existing rclone config file is left unchanged unless `?overwrite_rclone_config=true` is passed. Returns `409` if the file would move an existing storage away from its recorded backups. |
 | `POST` | `/api/settings/config-backup/run` | Trigger a config backup immediately. |
 
 ---

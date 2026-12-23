@@ -20,7 +20,7 @@ class RotationService:
         """Apply a single retention policy. Returns number of removed backups."""
         from app.database import SessionLocal
         from app.models import BackupJob, BackupRecord, RetentionPolicy, LogEntry
-        from app.services.storage_service import storage_service
+        from app.services.storage_service import archive_not_found_entry, storage_service
         from app.services.backup_claims import (
             REASON_RESTORING,
             claim_failure_reason,
@@ -89,6 +89,7 @@ class RotationService:
                         kept += 1
 
                 storage_errors = 0
+                last_error = ""
                 skipped_restoring = 0
                 for reason, rec in to_delete:
                     # Try to delete from storage
@@ -118,10 +119,12 @@ class RotationService:
                     if rec.storage_path and storage:
                         try:
                             config = json.loads(storage.config_json or "{}")
-                            storage_service.delete_remote(storage.type, config, rec.storage_path)
+                            if storage_service.delete_remote(storage.type, config, rec.storage_path) is False:
+                                db.add(archive_not_found_entry(rec))
                         except Exception as exc:
                             logger.warning("Failed to delete remote file %s: %s", rec.storage_path, exc)
                             storage_errors += 1
+                            last_error = f"{rec.storage_path}: {exc}"
                             release_claim(db, rec_id)
                             # Keep the DB row: dropping it here would orphan the
                             # remote file with nothing left pointing at it.
@@ -133,6 +136,12 @@ class RotationService:
                     else:
                         deleted_count += 1
                     removed += 1
+
+                if storage_errors:
+                    db.add(LogEntry(
+                        level="warning", job_name=job.name, details=last_error,
+                        message=f"Retention: {storage_errors} archive(s) could not be deleted, their records are kept",
+                    ))
 
                 job_deleted = deleted_age + deleted_count
                 if job_deleted > 0:

@@ -353,9 +353,32 @@ a storage whose path breaks this rule (one saved by an earlier version) fails.
 
 Update a storage backend. All fields optional.
 
+**Query params:**
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `force` | bool | Save although existing backups will be looked for at a new location (default `false`) |
+
+Changing the `type`, the S3 bucket or endpoint URL, or the FTP/SFTP host or port
+changes where DVBM looks for the backups already recorded on this storage. Use
+`force=true` only if the archives are at the new location too, under the same
+names. Backups recorded with the old S3 bucket then point at the new one. Other
+fields (credentials, name, folder, prefix, rclone remote) never ask: each backup
+record keeps its own folder and remote.
+
 **Response `200`:** `StorageBackend`  
 **Response `404`:** Not found  
-**Response `409`:** Name conflict  
+**Response `409`:** Name conflict (`detail` is a message string), or, without
+`force`, backups are recorded on the storage and its location changes:
+```json
+{
+  "detail": {
+    "code": "storage_location_changed",
+    "backup_count": 3,
+    "message": "Storage backend 'nas' has 3 recorded backup(s), and this change ..."
+  }
+}
+```
 **Response `422`:** `type` or `config` given and the result is a `localfs` path that is not allowed (as for `POST`)
 
 ---
@@ -712,8 +735,9 @@ where it is.
 ```json
 { "archive_deleted": true, "storage_missing": false }
 ```
-`archive_deleted` is `false` when there was no archive (e.g. a failed backup) or
-its storage backend no longer exists (`storage_missing: true`).
+`archive_deleted` is `false` when there was no archive (e.g. a failed backup),
+its storage backend no longer exists (`storage_missing: true`), or an S3 storage
+did not have it; the last case is also logged as a warning.
 
 **Response `404`:** Not found  
 **Response `409`:** A restore from this backup is queued or running, or it is already being deleted  
@@ -976,6 +1000,8 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 ```
 
 **Response `400`:** the file is invalid and nothing is imported. This includes a local filesystem storage whose path is outside `/local-backups` or overlaps the staging directory (the same rule as `POST /storages`), and a job name that `POST /jobs` would refuse.
+
+**Response `409`:** the file would change the location (see `PUT /storages/{storage_id}`) of an existing storage that has recorded backups. Nothing is imported; `detail` names the storages.
 
 ---
 
