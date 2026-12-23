@@ -582,7 +582,6 @@ class BackupService:
             label_value = job.label_value or job.name
             containers = docker_service.find_containers_by_label(label_key, label_value)
             container_ids = [c["id"] for c in containers]
-            container_names = [c["name"] for c in containers]
 
             if not containers:
                 raise RuntimeError(
@@ -607,16 +606,18 @@ class BackupService:
                 )
 
             # 3. Stop containers
-            running_ids = [
-                c["id"] for c in containers if c["status"] == "running"
-            ]
+            running = [c for c in containers if c["status"] == "running"]
+            running_ids = [c["id"] for c in running]
             # Record which containers we are about to stop *before* stopping
             # them, so a crash mid-backup leaves a trail for startup recovery.
-            record.containers_stopped = json.dumps(container_names)
+            # Only running ones: recovery starts whatever is named here, and a
+            # container the user had stopped must stay stopped.
+            record.containers_stopped = json.dumps([c["name"] for c in running])
             db.commit()
 
             stopped = docker_service.stop_containers(running_ids)
             stopped_names = [c["name"] for c in containers if c["id"] in set(stopped)]
+            record.containers_stopped = json.dumps(stopped_names)
             self._log(
                 db, "info", job.name,
                 f"Stopped {len(stopped)} container(s): {', '.join(stopped_names)}"
@@ -711,7 +712,6 @@ class BackupService:
             record.file_path = remote_path if storage.type == "localfs" else None
             record.storage_path = remote_path
             record.completed_at = datetime.now(timezone.utc)
-            record.containers_stopped = json.dumps(container_names)
             record.volumes_backed_up = json.dumps(exported_volumes)
             # An unverified upload stays a "success": the archive is probably
             # fine, and a "warning" backup could not be restored.
