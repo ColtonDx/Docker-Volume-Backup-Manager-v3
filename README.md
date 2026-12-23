@@ -467,6 +467,8 @@ The payload structure:
 
 `MAX_CONCURRENT_BACKUPS` (default: 1) controls how many jobs run at the same time. When a job is triggered and the limit is already reached, it enters a queue and waits until a slot opens.
 
+Whatever the limit, a job never runs twice at the same time: while a backup of it is queued or running, a scheduled run is skipped (with a warning in Logs) and "Run now" is refused with a message. A backup or restore that uses a volume another one is working on waits until that one has finished.
+
 The Job Queue page in the UI shows all jobs that are currently running or waiting in the queue. It polls every 3 seconds while jobs are active and every 5 seconds otherwise.
 
 Jobs in the queue show as "In Queue" status. Jobs that have acquired a slot and are executing show as "Running".
@@ -690,6 +692,8 @@ The payload structure:
 ### Job queue and concurrency
 
 `MAX_CONCURRENT_BACKUPS` (default: 1) controls how many jobs run at the same time. When a job is triggered and the limit is already reached, it enters a queue and waits until a slot opens.
+
+Whatever the limit, a job never runs twice at the same time: while a backup of it is queued or running, a scheduled run is skipped (with a warning in Logs) and "Run now" is refused with a message. A backup or restore that uses a volume another one is working on waits until that one has finished.
 
 The Job Queue page in the UI shows all jobs that are currently running or waiting in the queue. It polls every 3 seconds while jobs are active and every 5 seconds otherwise.
 

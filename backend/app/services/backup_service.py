@@ -22,6 +22,7 @@ import shutil
 import tarfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -257,9 +258,12 @@ class BackupService:
     def __init__(self) -> None:
         from app.config import settings
         # Semaphore limits how many backup/restore threads run simultaneously.
-        # Default is 1 (sequential) to prevent concurrent jobs from stopping
-        # the same containers or corrupting shared volumes.
+        # Default is 1 (sequential).
         self._semaphore = threading.Semaphore(settings.MAX_CONCURRENT_BACKUPS)
+        # Volumes of every waiting and running backup or restore, in the order
+        # they were asked for (see _exclusive). None: not known.
+        self._claims: dict[object, set[str] | None] = {}
+        self._claims_changed = threading.Condition()
         # Tracks job IDs waiting for the semaphore (not yet running).
         self._queued: set[int] = set()
         # Job IDs whose backup holds the semaphore (worker starting or running).
@@ -281,12 +285,24 @@ class BackupService:
                 return "queued"
         return None
 
-    def run_backup(self, job_id: int) -> None:
-        """Execute a backup for the given job. Runs in a background thread."""
+    def run_backup(self, job_id: int) -> bool:
+        """Execute a backup for the given job. Runs in a background thread.
+
+        Returns False, and starts nothing, if a backup of this job is already
+        queued or running.
+        """
         with self._queue_lock:
+            if job_id in self._queued or job_id in self._active:
+                return False
             self._queued.add(job_id)
         thread = threading.Thread(target=self._do_backup, args=(job_id,), daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            with self._queue_lock:
+                self._queued.discard(job_id)
+            raise
+        return True
 
     def restore_backup(self, backup_id: int, task_id: int | None = None) -> None:
         """Restore from a backup record. Runs in a background thread.
@@ -309,19 +325,101 @@ class BackupService:
     # Backup execution
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _exclusive(self, volumes_of):
+        """Hold a concurrency slot and the volumes *volumes_of()* names.
+
+        Waits until no run that asked earlier works on any of the same volumes.
+        Runs only ever wait for earlier ones, so they cannot deadlock. This is
+        kept in memory: every worker is started from this process, which holds
+        the volumes until the worker is dead, and a restart clears them.
+        *volumes_of* returns None if it cannot tell; that overlaps with every run.
+        """
+        while True:
+            volumes = volumes_of()
+            ticket = object()
+            with self._claims_changed:
+                self._claims[ticket] = volumes
+                while self._overlaps_earlier(ticket):
+                    self._claims_changed.wait()
+            try:
+                with self._semaphore:
+                    # The job's containers may have changed during the wait;
+                    # if they use other volumes now, queue again with those.
+                    now = volumes_of()
+                    if volumes is None or (now is not None and now <= volumes):
+                        yield
+                        return
+            finally:
+                with self._claims_changed:
+                    del self._claims[ticket]
+                    self._claims_changed.notify_all()
+
+    def _overlaps_earlier(self, ticket: object) -> bool:
+        mine = self._claims[ticket]
+        for other, volumes in self._claims.items():
+            if other is ticket:
+                break
+            if mine is None or volumes is None or mine & volumes:
+                return True
+        return False
+
+    @staticmethod
+    def _backup_volumes(job_id: int) -> set[str] | None:
+        """The volumes a backup of *job_id* would read now, or None if unknown."""
+        from app.config import settings
+        from app.database import SessionLocal
+        from app.models import BackupJob
+        from app.services.docker_service import docker_service
+
+        db = SessionLocal()
+        try:
+            job = db.get(BackupJob, job_id)
+            if job is None:
+                return set()
+            containers = docker_service.find_containers_by_label(
+                job.label_key or settings.DOCKER_LABEL_KEY, job.label_value or job.name, strict=True
+            )
+            return {v for c in containers for v in c["volumes"]}
+        except Exception as exc:
+            logger.warning("Could not look up the volumes of job %d: %s", job_id, exc)
+            return None
+        finally:
+            db.close()
+
+    @staticmethod
+    def _restore_volumes(backup_id: int, task_id: int | None) -> set[str] | None:
+        """The volumes this restore would write to, or None if unknown."""
+        from app.database import SessionLocal
+        from app.models import BackupRecord, RestoreTask
+
+        db = SessionLocal()
+        try:
+            task = db.get(RestoreTask, task_id) if task_id is not None else None
+            if task is not None and task.target == "new":
+                return set(json.loads(task.volume_map or "{}").values())
+            record = db.get(BackupRecord, backup_id)
+            return set(_json_list(record.volumes_backed_up)) if record is not None else set()
+        except Exception as exc:
+            logger.warning("Could not look up the volumes of restore %s: %s", task_id, exc)
+            return None
+        finally:
+            db.close()
+
     def _do_backup(self, job_id: int) -> None:
-        with self._semaphore:
+        try:
+            with self._exclusive(lambda: self._backup_volumes(job_id)):
+                with self._queue_lock:
+                    self._queued.discard(job_id)
+                    self._active.add(job_id)
+                self._run_with_timeout(job_id, kind="backup")
+        finally:
             with self._queue_lock:
                 self._queued.discard(job_id)
-                self._active.add(job_id)
-            try:
-                self._run_with_timeout(job_id, kind="backup")
-            finally:
-                with self._queue_lock:
-                    self._active.discard(job_id)
+                self._active.discard(job_id)
 
     def _do_restore(self, backup_id: int, task_id: int | None = None) -> None:
-        with self._semaphore:
+        with self._exclusive(lambda: self._restore_volumes(backup_id, task_id)):
             try:
                 self._mark_task_running(task_id)
                 self._run_with_timeout(backup_id, kind="restore", task_id=task_id)

@@ -253,7 +253,14 @@ def run_job_now(job_id: int, force: bool = Query(False), db: Session = Depends(g
                 ),
             },
         )
-    backup_service.run_backup(job_id)
+    if not backup_service.run_backup(job_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Job '{job.name}' already has a backup "
+                f"{backup_service.job_activity(job_id) or 'running'}, so no second one was started."
+            ),
+        )
     return {"message": f"Backup job '{job.name}' triggered"}
 
 

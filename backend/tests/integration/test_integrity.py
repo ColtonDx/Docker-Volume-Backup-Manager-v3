@@ -444,6 +444,49 @@ def test_timeout_during_the_upload_does_not_start_containers_again(env, make_sto
     assert env.container_status(container) == "exited"
 
 
+def test_a_job_on_a_volume_in_use_waits_until_the_other_worker_is_dead(
+    env, make_storage, make_job, db
+):
+    """Real worker processes and two slots: the first run hangs and is killed at
+    its timeout; the second, on the same volume, starts only then."""
+    import socket
+    import threading
+
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    vol = env.create_volume("shared-vol", {"f.txt": "data"})
+    jobs = []
+    with socket.create_server(("127.0.0.1", 0)) as silent, \
+         patch.object(backup_service, "_semaphore", threading.Semaphore(2)):
+        storage = make_storage(f"shared-store-{env.run_id}", "ftp", {
+            "host": "127.0.0.1", "port": silent.getsockname()[1], "username": "u", "password": "p",
+            "path": "/",
+        })
+        for n in (1, 2):
+            name = f"shared{n}-{env.run_id}"
+            env.create_workload(f"shared-app{n}", volumes={vol: "/data"}, labels={LABEL_KEY: name})
+            jobs.append(make_job(name, storage, LABEL_KEY, name, timeout_seconds=8).id)
+
+        def records(job_id):
+            db.expire_all()
+            return db.query(BackupRecord).filter_by(job_id=job_id).all()
+
+        backup_service.run_backup(jobs[0])
+        wait_for(lambda: records(jobs[0]), timeout=10, interval=0.1, what="the first run")
+        backup_service.run_backup(jobs[0])  # already running
+        backup_service.run_backup(jobs[1])
+        wait_for(
+            lambda: backup_service.job_activity(jobs[1]) is None and records(jobs[1]),
+            timeout=60, what="both runs to end",
+        )
+
+    first, second = records(jobs[0]), records(jobs[1])
+    assert len(first) == 1 and len(second) == 1
+    assert "timed out" in first[0].error_message
+    assert second[0].started_at >= first[0].completed_at
+
+
 def test_killed_worker_record_is_found_after_job_delete(
     env, make_storage, make_job, localfs_config, db
 ):

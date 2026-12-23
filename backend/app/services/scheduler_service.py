@@ -49,6 +49,23 @@ def job_needs_attention(job_id: int) -> bool:
         db.close()
 
 
+def log_skipped_run(job_id: int) -> None:
+    from app.database import SessionLocal
+    from app.models import BackupJob, LogEntry
+
+    logger.warning("Scheduled backup of job %d skipped: it is still queued or running", job_id)
+    db = SessionLocal()
+    try:
+        job = db.get(BackupJob, job_id)
+        db.add(LogEntry(
+            level="warning", job_name=job.name if job is not None else None,
+            message="Scheduled backup skipped: a backup of this job is still queued or running",
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+
 class SchedulerService:
     """Manages the APScheduler instance that fires backup jobs on cron schedules."""
 
@@ -304,7 +321,8 @@ class SchedulerService:
         if job_needs_attention(job_id):
             return
         logger.info("Cron trigger: running backup job %d", job_id)
-        backup_service.run_backup(job_id)
+        if not backup_service.run_backup(job_id):
+            log_skipped_run(job_id)
 
     @staticmethod
     def _run_config_backup() -> None:

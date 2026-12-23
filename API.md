@@ -156,7 +156,9 @@ Manually trigger a backup job immediately (runs in background).
 
 **Response `409`:** The job needs attention (`attention_reason` is set) and
 `force=true` was not given:
-`{"detail": {"code": "job_needs_attention", "message": "..."}}`
+`{"detail": {"code": "job_needs_attention", "message": "..."}}`  
+Or a backup of the job is already queued or running, also with `force=true`:
+`{"detail": "Job 'my-app' already has a backup running, ..."}`
 
 ---
 
