@@ -484,7 +484,7 @@ The Restore page lists all recorded successful backups. Clicking Restore on a ba
   4. Restarts the containers.
   5. Deletes the local copy of the archive.
 
-  If any volume import fails, the restore is marked as a warning and the other volumes are still imported. The containers are restarted regardless of partial failures. This is a one-way operation with no built-in rollback.
+  If any volume import fails, the restore is marked as failed. The other volumes are still imported, and the containers are left stopped. This is a one-way operation with no built-in rollback.
   Only the volumes recorded on the backup are restored. Backups registered by an import scan (`POST /api/backups/import`) have no recorded volume list, so they cannot be restored over the original volumes; restore them into new volumes (naming the volumes to take from the archive) or download them.
 - **New volume(s)**: restore into new Docker volumes, one per volume in the backup (by default `<volume>-restored-<date>`; untick a volume to leave it out). The names must be valid Docker volume names and must not exist yet: an existing volume is never overwritten this way. No containers are stopped. New volumes whose import fails are removed again. Use this to inspect a backup or to recover single files without touching the running application.
 - **Download**: save the archive (`.tar.gz`, one folder per volume) to your computer. It is streamed from the storage backend exactly as stored; DVBM does not encrypt archives, so it can be opened with `tar -xzf`.
@@ -707,7 +707,7 @@ The Restore page lists all recorded successful backups. Selecting a backup and c
 4. Restarts the containers.
 5. Deletes the local copy of the archive.
 
-If any volume import fails, the restore is marked as a warning and the other volumes are still imported. The containers are restarted regardless of partial failures.
+If any volume import fails, the restore is marked as failed. The other volumes are still imported, and the containers are left stopped.
 
 Restore does not create a new backup record. It is a one-way operation with no built-in rollback.
 
