@@ -1013,7 +1013,7 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 | `storage_path` | string\|null | Path on the storage backend |
 | `started_at` | datetime | — |
 | `completed_at` | datetime\|null | — |
-| `error_message` | string\|null | — |
+| `error_message` | string\|null | Why the backup failed or is incomplete. On a `success`, `Not verified: <reason>` means the uploaded archive could not be checked. |
 | `containers_stopped` | string[] | Container names stopped during backup |
 | `volumes_backed_up` | string[] | Volume names included in archive |
 

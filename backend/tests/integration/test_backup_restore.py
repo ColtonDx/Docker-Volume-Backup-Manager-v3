@@ -245,9 +245,9 @@ def test_delete_remote_removes_the_object(
 
     storage_service.delete_remote(storage_type, storage_config, record.storage_path)
 
-    assert storage_service.remote_size(
-        storage_type, storage_config, record.storage_path
-    ) is None, "object still present after delete_remote"
+    # Reported as missing, not merely as "could not check".
+    with pytest.raises(FileNotFoundError):
+        storage_service.remote_size(storage_type, storage_config, record.storage_path)
 
 
 def test_multiple_volumes_are_all_captured(env, make_storage, make_job, localfs_config):

@@ -249,6 +249,15 @@ describe("Restore page backup link", () => {
     expect(rowOf(50)).toBeNull();
   });
 
+  it("shows why a successful backup is not verified and keeps it restorable", async () => {
+    api.fetchBackup.mockResolvedValue(record({ id: 8, error_message: "Not verified: connection reset" }));
+    renderAt("/restore?backup=8", restoreRoute);
+
+    await waitFor(() => expect(rowOf(8)).not.toBeNull());
+    expect(rowOf(8)!.textContent).toContain("Not verified: connection reset");
+    expect(within(rowOf(8)!).getByRole("button", { name: /Restore/ }).hasAttribute("disabled")).toBe(false);
+  });
+
   it("explains that a warning backup cannot be restored and disables its Restore button", async () => {
     renderAt("/restore?backup=40", restoreRoute);
 

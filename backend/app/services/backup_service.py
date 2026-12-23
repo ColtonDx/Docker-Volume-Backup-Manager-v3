@@ -108,6 +108,11 @@ RESTORE_NO_VOLUMES_MESSAGE = (
     "volumes to take from the archive, or download the archive."
 )
 
+# Waits between attempts to read an uploaded archive's size. Short, and given up
+# after VERIFY_RETRY_SECONDS, because the containers are stopped meanwhile.
+VERIFY_RETRY_DELAYS = (2, 5)
+VERIFY_RETRY_SECONDS = 60
+
 ARCHIVE_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
 
 
@@ -679,8 +684,9 @@ class BackupService:
 
             # 5b. Verify the uploaded object exists and matches the local size.
             # Without this a truncated transfer is still recorded as success.
+            unverified: str | None = None
             if _verify_backups_enabled(db):
-                self._verify_upload(
+                unverified = self._verify_upload(
                     db, job.name, storage.type, storage_config,
                     remote_path, archive_size,
                 )
@@ -707,10 +713,15 @@ class BackupService:
             record.completed_at = datetime.now(timezone.utc)
             record.containers_stopped = json.dumps(container_names)
             record.volumes_backed_up = json.dumps(exported_volumes)
+            # An unverified upload stays a "success": the archive is probably
+            # fine, and a "warning" backup could not be restored.
+            problems = []
             if failed_volumes:
-                record.error_message = (
-                    f"Volumes not backed up: {'; '.join(failure_reasons)}"
-                )
+                problems.append(f"Volumes not backed up: {'; '.join(failure_reasons)}")
+            if unverified:
+                problems.append(f"Not verified: {unverified}")
+            if problems:
+                record.error_message = " | ".join(problems)
             db.commit()
 
             size_str = self._format_size(archive_size)
@@ -729,11 +740,15 @@ class BackupService:
             else:
                 self._log(
                     db, "success", job.name,
-                    "Backup completed successfully",
+                    "Backup completed, but not verified" if unverified
+                    else "Backup completed successfully",
                     f"Size: {size_str} | Duration: {dur_str} | Storage: {storage.name}"
                 )
                 # 8. Notify
-                notification_service.notify_event("success", job.name, f"Backup completed: {size_str}")
+                note = f" (not verified: {unverified})" if unverified else ""
+                notification_service.notify_event(
+                    "success", job.name, f"Backup completed: {size_str}{note}"
+                )
 
             # 9. Apply retention policy if one is linked to this job
             if job.retention_id:
@@ -813,22 +828,36 @@ class BackupService:
     def _verify_upload(
         self, db, job_name: str, storage_type: str, storage_config: dict,
         remote_path: str, expected_size: int,
-    ) -> None:
+    ) -> str | None:
         """Confirm the uploaded object exists and matches the local archive size.
 
-        Raises RuntimeError on mismatch so the record is not written as success.
+        Raises RuntimeError if it is missing or has another size, so the record
+        is not written as success. Returns None when verified, or the reason
+        when the size could not be read.
         """
         from app.services.storage_service import storage_service
 
-        remote_size = storage_service.remote_size(storage_type, storage_config, remote_path)
+        remote_size = None
+        reason = "the storage backend does not report file sizes"
+        started = time.monotonic()
+        for delay in (*VERIFY_RETRY_DELAYS, None):
+            try:
+                remote_size = storage_service.remote_size(storage_type, storage_config, remote_path)
+                break
+            except Exception as exc:
+                logger.warning("Could not check uploaded archive %s: %s", remote_path, exc)
+                if delay is not None and time.monotonic() - started < VERIFY_RETRY_SECONDS:
+                    time.sleep(delay)
+                    continue
+                if isinstance(exc, FileNotFoundError):
+                    raise RuntimeError(
+                        f"Upload verification failed: no archive found at {remote_path}"
+                    ) from exc
+                reason = f"could not read the uploaded archive's size: {exc}"
+                break
         if remote_size is None:
-            # Backend cannot report a size — record the gap rather than
-            # silently claiming the upload was verified.
-            self._log(
-                db, "warning", job_name,
-                "Upload verification skipped: storage backend did not report a size",
-            )
-            return
+            self._log(db, "warning", job_name, f"Backup not verified: {reason}")
+            return reason
         if remote_size != expected_size:
             raise RuntimeError(
                 f"Upload verification failed: remote object is {remote_size} bytes, "
@@ -838,6 +867,7 @@ class BackupService:
             db, "info", job_name,
             f"Upload verified: {self._format_size(remote_size)} on remote",
         )
+        return None
 
     # ------------------------------------------------------------------
     # Restore execution

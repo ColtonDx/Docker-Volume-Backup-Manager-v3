@@ -140,15 +140,18 @@ class StorageService:
     # ------------------------------------------------------------------
 
     def remote_size(self, backend_type: str, config: dict[str, Any], remote_path: str) -> int | None:
-        """Return the size in bytes of a remote object, or None if unknown."""
+        """Return the size in bytes of a remote object, or None if the backend reports none.
+
+        Raises FileNotFoundError if the object is not there, and any other
+        exception if the backend could not be asked, so a failed check is never
+        mistaken for an answer.
+        """
         handler = self._get_handler(backend_type)
         if "size" not in handler:
             return None
-        try:
-            return handler["size"](config, remote_path)
-        except Exception as exc:
-            logger.warning("Could not stat remote object %s: %s", remote_path, exc)
-            return None
+        size = handler["size"](config, remote_path)
+        # rclone reports -1 for remotes that do not know an object's size.
+        return size if size >= 0 else None
 
     # ------------------------------------------------------------------
     # Test connection
@@ -496,7 +499,14 @@ class StorageService:
         client = StorageService._s3_client(config)
         bucket = config["bucket"]
         key = remote_path.replace(f"s3://{bucket}/", "")
-        return int(client.head_object(Bucket=bucket, Key=key)["ContentLength"])
+        from botocore.exceptions import ClientError
+
+        try:
+            return int(client.head_object(Bucket=bucket, Key=key)["ContentLength"])
+        except ClientError as exc:
+            if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+                raise FileNotFoundError(f"no object at {remote_path}") from exc
+            raise
 
 
     @staticmethod
@@ -649,8 +659,20 @@ class StorageService:
         if config.get("use_sftp", False):
             with StorageService._sftp_connect(config) as sftp:
                 return int(sftp.stat(remote_path).st_size)
+        from ftplib import error_perm, error_temp
+
         with StorageService._ftp_connect(config) as ftp:
-            size = ftp.size(remote_path)
+            ftp.voidcmd("TYPE I")  # many servers refuse SIZE in ASCII mode
+            try:
+                size = ftp.size(remote_path)
+            except (error_perm, error_temp) as exc:
+                # "No such file" or "SIZE not allowed": the folder tells which.
+                folder, _, name = remote_path.rpartition("/")
+                ftp.cwd(folder or "/")
+                names = [n.rsplit("/", 1)[-1] for n in ftp.nlst()]
+                if names and name not in names:
+                    raise FileNotFoundError(f"no file at {remote_path}") from exc
+                raise
             if size is None:
                 raise RuntimeError("FTP server did not report a size")
             return int(size)
@@ -846,13 +868,23 @@ class StorageService:
     def _rclone_size(config: dict, remote_path: str) -> int:
         from app.config import settings
 
-        cmd = [settings.RCLONE_BINARY, "lsjson", remote_path, "--config", settings.RCLONE_CONFIG]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if result.returncode != 0:
-            raise RuntimeError(f"rclone lsjson failed: {result.stderr.strip()}")
-        entries = json.loads(result.stdout or "[]")
+        def _lsjson(target: str) -> list[dict]:
+            cmd = [settings.RCLONE_BINARY, "lsjson", target, "--config", settings.RCLONE_CONFIG]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if result.returncode in (3, 4):  # directory / file not found
+                return []
+            if result.returncode != 0:
+                raise RuntimeError(f"rclone lsjson failed: {result.stderr.strip()}")
+            return json.loads(result.stdout or "[]")
+
+        entries = _lsjson(remote_path)
         if not entries:
-            raise RuntimeError(f"rclone reported no object at {remote_path}")
+            # Credentials that may list but not read look the same as a missing
+            # object here, so the folder has the last word.
+            folder, _, name = remote_path.rpartition("/")
+            entries = [e for e in _lsjson(folder) if e["Name"] == name] if folder else []
+        if not entries:
+            raise FileNotFoundError(f"rclone reported no object at {remote_path}")
         return int(entries[0]["Size"])
 
 

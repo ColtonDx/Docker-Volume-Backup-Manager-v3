@@ -477,15 +477,26 @@ class DockerService:
         if not self.client:
             return False
 
+        import tarfile
+
         container = None
         try:
+            with tarfile.open(source_tar) as tar:
+                has_data = any(member.name != "." for member in tar)
+
             self._ensure_helper_image()
 
-            # Clear existing volume data with a disposable container
+            # Clear existing volume data with a disposable container. It exits
+            # non-zero (raising here) unless the volume is really empty, so new
+            # data is never mixed with what could not be removed.
             self.client.containers.run(
                 self.HELPER_IMAGE,
                 labels=self._helper_labels(owner),
-                command=["sh", "-c", "rm -rf /volume_data/* /volume_data/.[!.]* 2>/dev/null; true"],
+                command=[
+                    "sh", "-c",
+                    "find /volume_data -mindepth 1 -maxdepth 1 -exec rm -rf {} +; "
+                    'left=$(ls -A /volume_data) && [ -z "$left" ]',
+                ],
                 volumes={volume_name: {"bind": "/volume_data", "mode": "rw"}},
                 remove=True,
             )
@@ -523,7 +534,7 @@ class DockerService:
                 volumes={volume_name: {"bind": "/volume_data", "mode": "ro"}},
                 remove=True,
             )
-            if not verify or not verify.strip():
+            if has_data and not (verify or b"").strip():
                 logger.warning("Volume %s appears empty after import", volume_name)
                 return False
 

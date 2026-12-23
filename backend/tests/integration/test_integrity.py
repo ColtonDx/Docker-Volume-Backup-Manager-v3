@@ -498,3 +498,50 @@ def test_imported_backup_without_a_volume_list_is_not_restored_over_volumes(
 
     assert env.read_volume(vol) == changed, "a record without a volume list overwrote a volume"
     assert env.container_status(container) == "running"
+
+
+def test_import_of_an_empty_volume_empties_it_and_succeeds(env, tmp_path):
+    """An empty volume is a valid backup: restoring it must not read as a failure."""
+    from app.services.docker_service import docker_service
+
+    vol = env.create_volume("empty-vol", {"later.txt": "x", ".hidden": "x", "..odd": "x", "d/f": "x"})
+    source = tmp_path / "empty.tar"
+    with tarfile.open(source, "w") as tar:
+        root = tarfile.TarInfo(".")
+        root.type = tarfile.DIRTYPE
+        tar.addfile(root)
+
+    assert docker_service.import_volume(vol, str(source)) is True
+    assert env.read_volume(vol) == {}
+
+
+def test_restore_does_not_import_over_a_volume_it_could_not_empty(
+    env, make_storage, make_job, localfs_config, db
+):
+    """Old and new files must never be mixed."""
+    from app.models import LogEntry
+    from app.services.docker_service import docker_service
+
+    job_name = f"noclear-{env.run_id}"
+    vol = env.create_volume("noclear-vol", {"old.txt": "old"})
+    env.create_workload("noclear-app", volumes={vol: "/data"}, labels={LABEL_KEY: job_name})
+    storage = make_storage(f"noclear-store-{env.run_id}", "localfs", localfs_config)
+    job = make_job(job_name, storage, LABEL_KEY, job_name)
+    record = run_backup(job.id)
+    env.write_volume(vol, {"newer.txt": "newer"})
+
+    containers = docker_service.client.containers
+    real_run = type(containers).run
+
+    def read_only_clear(self, image, command=None, **kwargs):
+        if "rm -rf" in str(command):
+            kwargs["volumes"] = {vol: {"bind": "/volume_data", "mode": "ro"}}
+        return real_run(self, image, command, **kwargs)
+
+    with patch.object(type(containers), "run", read_only_clear):
+        run_restore(record.id)
+
+    messages = [e.message for e in db.query(LogEntry).filter(
+        LogEntry.job_name == job_name, LogEntry.level == "error")]
+    assert any("could not import volume(s)" in m for m in messages), messages
+    assert env.read_volume(vol) == {"old.txt": "old", "newer.txt": "newer"}
