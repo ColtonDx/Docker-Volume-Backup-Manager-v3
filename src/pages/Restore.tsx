@@ -538,6 +538,9 @@ export default function Restore() {
                               ? backup.volumes_backed_up.join(", ")
                               : "—"}
                           </p>
+                          {backup.status === "success" && backup.error_message && (
+                            <p className="mt-1 text-xs text-warning [overflow-wrap:anywhere]">{backup.error_message}</p>
+                          )}
                         </div>
                       </div>
                     </TableCell>

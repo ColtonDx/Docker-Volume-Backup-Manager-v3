@@ -1,6 +1,6 @@
 # Docker Volume Backup Manager v3
 
-A self-hosted web app for backing up Docker container volumes. It stops the target containers, archives their volumes into a `.tar.gz`, uploads the archive to your chosen storage backend, restarts the containers, and records the result. Everything is configured through a browser UI. The whole thing runs as a single Docker container.
+A self-hosted web app for backing up Docker container volumes. It stops the target containers, exports their volumes, restarts the containers, uploads the volumes as a `.tar.gz` archive to your chosen storage backend, and records the result. Everything is configured through a browser UI. The whole thing runs as a single Docker container.
 
 ---
 
@@ -39,14 +39,14 @@ A self-hosted web app for backing up Docker container volumes. It stops the targ
    - Finds all containers with that label.
    - Collects the named volumes attached to those containers.
    - Stops the running containers.
-   - Exports each volume using a temporary Alpine helper container and bundles everything into a `.tar.gz` archive.
-   - Uploads the archive to the configured storage backend.
+   - Exports each volume using a temporary Alpine helper container.
    - Restarts the containers.
+   - Bundles everything into a `.tar.gz` archive and uploads it to the configured storage backend.
    - Records the result (size, duration, status) in the database.
    - Runs the retention policy if one is configured.
    - Sends notifications if any channels are subscribed to the outcome.
 
-If a backup fails after containers have already been stopped, the containers are **not** automatically restarted. They will need to be started manually, or they will start again on the next scheduled backup run.
+The containers are only down while their volumes are exported. If a backup fails, times out or is interrupted by an application restart during that time, the containers it stopped are started again. Containers that were already stopped before the backup stay stopped.
 
 ---
 
@@ -300,9 +300,9 @@ A backup job defines what gets backed up and where. Each job has:
 2. Collect the named Docker volumes attached to those containers. Duplicate volumes are deduplicated.
 3. Stop any containers that are currently running.
 4. For each volume, spin up a temporary `alpine` container with the volume mounted, tar the contents into a staging directory, and remove the helper container.
-5. Bundle all exported volume directories into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
-6. Upload the archive to the configured storage backend.
-7. Restart the containers that were stopped.
+5. Restart the containers that were stopped.
+6. Bundle all exported volumes into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
+7. Upload the archive to the configured storage backend.
 8. Write a record to the database with size, duration, file path, and status.
 9. Delete the archive from the staging directory.
 10. Apply the retention policy if one is set.
@@ -467,6 +467,8 @@ The payload structure:
 
 `MAX_CONCURRENT_BACKUPS` (default: 1) controls how many jobs run at the same time. When a job is triggered and the limit is already reached, it enters a queue and waits until a slot opens.
 
+Whatever the limit, a job never runs twice at the same time: while a backup of it is queued or running, a scheduled run is skipped (with a warning in Logs) and "Run now" is refused with a message. A backup or restore that uses a volume another one is working on waits until that one has finished.
+
 The Job Queue page in the UI shows all jobs that are currently running or waiting in the queue. It polls every 3 seconds while jobs are active and every 5 seconds otherwise.
 
 Jobs in the queue show as "In Queue" status. Jobs that have acquired a slot and are executing show as "Running".
@@ -478,13 +480,13 @@ Each job also has an optional `timeout_seconds` field. If the job runs longer th
 The Restore page lists all recorded successful backups. Clicking Restore on a backup asks where to restore it to:
 
 - **Original volume(s)**: overwrite the volumes the backup came from. This:
-  1. Downloads the archive from the storage backend to the staging directory.
+  1. Downloads the archive from the storage backend to the staging directory and checks it. If it is damaged, or one of the backup's volumes is not in it, the restore fails here, with nothing stopped or written.
   2. Stops the containers associated with the job, plus any other running container that mounts one of the backup's volumes, labelled or not. If Docker cannot say which containers use the volumes, the restore fails here, before anything is stopped or written.
-  3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
+  3. Imports each volume back into the named Docker volume using a temporary helper container.
   4. Restarts the containers.
   5. Deletes the local copy of the archive.
 
-  If any volume import fails, the restore is marked as a warning and the other volumes are still imported. The containers are restarted regardless of partial failures. This is a one-way operation with no built-in rollback.
+  If any volume import fails, the restore is marked as failed. The other volumes are still imported, and the containers are left stopped. This is a one-way operation with no built-in rollback.
   Only the volumes recorded on the backup are restored. Backups registered by an import scan (`POST /api/backups/import`) have no recorded volume list, so they cannot be restored over the original volumes; restore them into new volumes (naming the volumes to take from the archive) or download them.
 - **New volume(s)**: restore into new Docker volumes, one per volume in the backup (by default `<volume>-restored-<date>`; untick a volume to leave it out). The names must be valid Docker volume names and must not exist yet: an existing volume is never overwritten this way. No containers are stopped. New volumes whose import fails are removed again. Use this to inspect a backup or to recover single files without touching the running application.
 - **Download**: save the archive (`.tar.gz`, one folder per volume) to your computer. It is streamed from the storage backend exactly as stored; DVBM does not encrypt archives, so it can be opened with `tar -xzf`.
@@ -524,9 +526,9 @@ A backup job defines what gets backed up and where. Each job has:
 2. Collect the named Docker volumes attached to those containers. Duplicate volumes are deduplicated.
 3. Stop any containers that are currently running.
 4. For each volume, spin up a temporary `alpine` container with the volume mounted, tar the contents into a staging directory, and remove the helper container.
-5. Bundle all exported volume directories into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
-6. Upload the archive to the configured storage backend.
-7. Restart the containers that were stopped.
+5. Restart the containers that were stopped.
+6. Bundle all exported volumes into a single `.tar.gz` archive named `<job_name>_<timestamp>.tar.gz`.
+7. Upload the archive to the configured storage backend.
 8. Write a record to the database with size, duration, file path, and status.
 9. Delete the archive from the staging directory.
 10. Apply the retention policy if one is set.
@@ -691,6 +693,8 @@ The payload structure:
 
 `MAX_CONCURRENT_BACKUPS` (default: 1) controls how many jobs run at the same time. When a job is triggered and the limit is already reached, it enters a queue and waits until a slot opens.
 
+Whatever the limit, a job never runs twice at the same time: while a backup of it is queued or running, a scheduled run is skipped (with a warning in Logs) and "Run now" is refused with a message. A backup or restore that uses a volume another one is working on waits until that one has finished.
+
 The Job Queue page in the UI shows all jobs that are currently running or waiting in the queue. It polls every 3 seconds while jobs are active and every 5 seconds otherwise.
 
 Jobs in the queue show as "In Queue" status. Jobs that have acquired a slot and are executing show as "Running".
@@ -701,13 +705,13 @@ Each job also has an optional `timeout_seconds` field. If the job runs longer th
 
 The Restore page lists all recorded successful backups. Selecting a backup and clicking Restore:
 
-1. Downloads the archive from the storage backend to the staging directory.
+1. Downloads the archive from the storage backend to the staging directory and checks it. If it is damaged, or one of the backup's volumes is not in it, the restore fails with nothing stopped or written.
 2. Stops the containers associated with the job, plus any other running container that mounts one of the backup's volumes. If Docker cannot say which containers use the volumes, the restore fails before anything is stopped or written.
-3. Extracts the archive and imports each volume directory back into the named Docker volume using a temporary helper container.
+3. Imports each volume back into the named Docker volume using a temporary helper container.
 4. Restarts the containers.
 5. Deletes the local copy of the archive.
 
-If any volume import fails, the restore is marked as a warning and the other volumes are still imported. The containers are restarted regardless of partial failures.
+If any volume import fails, the restore is marked as failed. The other volumes are still imported, and the containers are left stopped.
 
 Restore does not create a new backup record. It is a one-way operation with no built-in rollback.
 
@@ -942,7 +946,7 @@ pytest tests/integration   # real containers and storage backends
 pytest tests               # everything
 ```
 
-The integration suite creates disposable containers and volumes, starts a MinIO
+The integration suite creates disposable containers and volumes, starts an S3
 server and an SFTP server, and runs a full backup → wipe → restore cycle against
 each of the four storage backends, comparing the restored volume against the
 original byte for byte. It also covers container discovery, restart behaviour on

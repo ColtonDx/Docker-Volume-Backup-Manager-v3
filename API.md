@@ -156,7 +156,9 @@ Manually trigger a backup job immediately (runs in background).
 
 **Response `409`:** The job needs attention (`attention_reason` is set) and
 `force=true` was not given:
-`{"detail": {"code": "job_needs_attention", "message": "..."}}`
+`{"detail": {"code": "job_needs_attention", "message": "..."}}`  
+Or a backup of the job is already queued or running, also with `force=true`:
+`{"detail": "Job 'my-app' already has a backup running, ..."}`
 
 ---
 
@@ -552,8 +554,9 @@ A restore to the original volumes stops the containers matching the job's label
 containers the backup itself stopped (`containers_stopped`), and any other
 running container that mounts one of the record's volumes, labelled or not; it
 restarts exactly those afterwards. If Docker returns an error while these are
-looked up, the restore ends as `error` before any container is stopped or any
-volume written. A restore to new volumes creates them (labelled
+looked up, the archive is damaged, or one of the record's volumes is not in it,
+the restore ends as `error` before any container is stopped or any volume
+written. A restore to new volumes creates them (labelled
 `dvbm.restored-from-backup=<backup id>` and `dvbm.restore-task=<restore id>`),
 imports into them, and removes any it created if the restore fails. Only volumes
 carrying that restore's own `dvbm.restore-task` label are ever removed; any it
@@ -972,7 +975,7 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 }
 ```
 
-**Response `400`:** the file is invalid and nothing is imported. This includes a local filesystem storage whose path is outside `/local-backups` or overlaps the staging directory (the same rule as `POST /storages`).
+**Response `400`:** the file is invalid and nothing is imported. This includes a local filesystem storage whose path is outside `/local-backups` or overlaps the staging directory (the same rule as `POST /storages`), and a job name that `POST /jobs` would refuse.
 
 ---
 
@@ -1013,7 +1016,7 @@ Import configuration from a `.zip` file exported by `GET /settings/export`. Exis
 | `storage_path` | string\|null | Path on the storage backend |
 | `started_at` | datetime | — |
 | `completed_at` | datetime\|null | — |
-| `error_message` | string\|null | — |
+| `error_message` | string\|null | Why the backup failed or is incomplete. On a `success`, `Not verified: <reason>` means the uploaded archive could not be checked. |
 | `containers_stopped` | string[] | Container names stopped during backup |
 | `volumes_backed_up` | string[] | Volume names included in archive |
 

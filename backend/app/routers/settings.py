@@ -20,7 +20,7 @@ from app.models import (
     Setting,
     StorageBackend,
 )
-from app.schemas import SettingsBundle
+from app.schemas import SettingsBundle, _validate_safe_name
 from app.services import rclone_config
 
 logger = logging.getLogger(__name__)
@@ -103,6 +103,16 @@ def _check_imported_localfs_paths(storages_list: list) -> None:
                 status_code=400,
                 detail=f"Storage '{item.get('name', item.get('id'))}' in storage_backends.json: {exc}",
             )
+
+
+def _check_imported_job_names(jobs_list: list) -> None:
+    """Refuse an import with a job name the job API would refuse (400)."""
+    for item in jobs_list:
+        name = item.get("name") if isinstance(item, dict) else None
+        try:
+            _validate_safe_name(name if isinstance(name, str) else "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Job {name!r} in backup_jobs.json: {exc}")
 
 
 @router.get("", response_model=SettingsBundle)
@@ -277,6 +287,10 @@ def import_config(
     storages_list = _read_json("storage_backends.json")
     if storages_list and isinstance(storages_list, list):
         _check_imported_localfs_paths(storages_list)
+    # Job names become archive file names, so an unsafe one is refused here too.
+    jobs_list = _read_json("backup_jobs.json")
+    if jobs_list and isinstance(jobs_list, list):
+        _check_imported_job_names(jobs_list)
 
     imported: dict[str, Any] = {}
     previous_settings = {row.key: _decode_setting(row.value) for row in db.query(Setting).all()}
@@ -371,7 +385,6 @@ def import_config(
         imported["notification_channels"] = len(notif_list)
 
     # ── 6. Backup Jobs (depends on storages, schedules, retention) ────────
-    jobs_list = _read_json("backup_jobs.json")
     if jobs_list and isinstance(jobs_list, list):
         for item in jobs_list:
             row = db.get(BackupJob, item["id"])

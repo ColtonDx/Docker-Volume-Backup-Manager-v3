@@ -28,6 +28,16 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlcipher-dev
 
+      # The rclone tests skip without it. Same version and checksum as the image.
+      - name: Install rclone
+        run: |
+          version=$(sed -n 's/^ARG RCLONE_VERSION=//p' Dockerfile)
+          sha256=$(sed -n 's/^ARG RCLONE_SHA256_AMD64=//p' Dockerfile)
+          curl -fsSL -o /tmp/rclone.zip "https://github.com/rclone/rclone/releases/download/v${version}/rclone-v${version}-linux-amd64.zip"
+          echo "${sha256}  /tmp/rclone.zip" | sha256sum -c -
+          sudo unzip -j /tmp/rclone.zip "rclone-v${version}-linux-amd64/rclone" -d /usr/bin
+          sudo chmod 0755 /usr/bin/rclone
+
       - name: Install Python dependencies
         working-directory: backend
         run: |

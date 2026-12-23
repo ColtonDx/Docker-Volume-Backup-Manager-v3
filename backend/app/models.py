@@ -132,7 +132,8 @@ class BackupRecord(Base):
     started_at = Column(DateTime, nullable=False, default=_utcnow)
     completed_at = Column(DateTime, nullable=True)
     error_message = Column(Text, nullable=True)
-    # JSON-encoded lists
+    # JSON-encoded lists. While a backup runs, volumes_backed_up is NULL until
+    # its volumes are exported and the containers it stopped are started again.
     containers_stopped = Column(Text, nullable=True)
     volumes_backed_up = Column(Text, nullable=True)
 

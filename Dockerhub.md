@@ -1,6 +1,6 @@
 # Docker Volume Backup Manager v3
 
-A self-hosted web app for automating Docker container volume backups. It stops your containers, archives their volumes, uploads the archive to your chosen storage backend, and restarts the containers. Runs as a single Docker container with a browser-based UI.
+A self-hosted web app for automating Docker container volume backups. It stops your containers, exports their volumes, restarts the containers, and uploads the archive to your chosen storage backend. Runs as a single Docker container with a browser-based UI.
 
 **Full documentation and source:** [github.com/ColtonDx/Docker-Volume-Backup-Manager-v3](https://github.com/ColtonDx/Docker-Volume-Backup-Manager-v3)
 

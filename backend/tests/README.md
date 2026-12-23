@@ -5,7 +5,7 @@ Two layers:
 - `unit/` — no Docker, no network. Pure logic: validators, redaction, retention
   arithmetic, tar safety. Runs in about a second.
 - `integration/` — spins up real Docker containers, volumes and storage services
-  (MinIO, SFTP) and exercises backup and restore end to end against them.
+  (an S3 server, SFTP) and exercises backup and restore end to end against them.
 
 ## Running
 
@@ -42,7 +42,7 @@ Everything is namespaced with a per-run id and torn down afterwards, including
 on failure:
 
 - Docker volumes named `dvbmtest-<runid>-*`
-- Containers named `dvbmtest-<runid>-*` (busybox workloads, MinIO, SFTP)
+- Containers named `dvbmtest-<runid>-*` (busybox workloads, S3, SFTP)
 - A temporary directory holding the SQLite database, staging area and
   local-filesystem backup target
 
@@ -65,6 +65,8 @@ docker volume rm $(docker volume ls -q --filter name=dvbmtest-) 2>/dev/null
 | localfs paths | confinement to the allowed roots |
 | Data safety (`test_restore_to.py`) | a localfs storage that is, contains or sits inside the staging directory is refused on create/update and at upload (the backup fails, nothing recorded as success); `/backups` points users to `/local-backups`; import and retention for job `app` never touch `app_db_…` archives; an original restore of a record with no volume list is refused (restore to new volumes still works); a Docker error while finding the containers to stop aborts the restore before any stop or write; unlabelled running containers that mount a restored volume are stopped and restarted |
 | SSRF guard | metadata, loopback, RFC1918 and non-HTTP targets blocked |
+| Run exclusion (`test_run_exclusion.py`) | one run per job at a time (second one refused or skipped with a message); runs on the same volume wait, in order; nothing stays locked after a failure |
+| Container restart (`test_container_restart.py`) | containers run again during the upload and are started once, whether the backup succeeds, fails or is killed; one the user stopped stays stopped |
 | Auth | password comparison, rate limiter lockout and reset |
 | Retention | the last backup is never deleted, floor vs max interaction, failed remote deletes keep their row |
 | Restore to / download (`test_restore_to.py`) | volume-name rules, refusing existing volumes, multi-volume mapping; the restore API with and without a body; the restore worker's new-volume path (no containers stopped, partial and total failure clean up the volumes it created, log levels); restores waiting in the queue for the concurrency slot, a failed restore through the real worker process; killed and interrupted restores leave containers stopped, remove orphaned helpers and only label-matched new volumes; delete/restore exclusion (including a race) and retention skipping records being restored; download streaming, headers, bearer and one-time ticket auth (not burned by a 404/400), cleanup on client disconnect, chunked reads for local, S3 and rclone; an original restore that fails after writing leaves containers stopped and pauses the affected jobs (scheduled backups, retention, run-now warning), one that fails before writing restarts them; claims are released on every delete failure and expire; a restore that worked but could not save its result keeps its volumes; aborted FTP downloads drop the connection instead of waiting for QUIT |
@@ -99,12 +101,13 @@ asserts the behaviour directly so the protection is covered on any interpreter.
 | Backend | Needs |
 |---|---|
 | `localfs` | nothing |
-| `s3` | MinIO image (`minio/minio`), pulled automatically |
+| `s3` | Versity S3 Gateway image (`versity/versitygw`, pinned in `harness.py`), pulled automatically |
 | `ftp` (SFTP mode) | `atmoz/sftp` image, pulled automatically |
-| `rclone` | an `rclone` binary on PATH; the suite writes its own config |
+| `rclone` | an `rclone` binary on PATH and the S3 server; the suite writes its own config |
 
-Backends whose prerequisites are missing are skipped individually rather than
-failing the run.
+With Docker available, an S3 server that cannot be pulled or started fails the
+S3 and rclone tests. The rclone tests are skipped without an `rclone` binary,
+and the SFTP tests if that server cannot be started.
 
 ## Notes for anyone extending this
 

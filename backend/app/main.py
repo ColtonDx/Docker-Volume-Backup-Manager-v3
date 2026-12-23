@@ -129,7 +129,6 @@ def _recover_interrupted_jobs() -> None:
     A record left in "running" is otherwise reported as an active job forever,
     and the containers it stopped are never restarted.
     """
-    import json
     import logging
     _log = logging.getLogger(__name__)
     try:
@@ -137,6 +136,7 @@ def _recover_interrupted_jobs() -> None:
 
         from app.database import SessionLocal
         from app.models import BackupRecord, LogEntry
+        from app.services.backup_service import backup_service
         from app.services.docker_service import docker_service
 
         db = SessionLocal()
@@ -146,16 +146,13 @@ def _recover_interrupted_jobs() -> None:
                 return
 
             for record in stale:
+                names = backup_service._containers_left_stopped(record)
+                record.volumes_backed_up = None
                 record.status = "error"
                 record.error_message = "Interrupted by application restart"
                 record.completed_at = datetime.now(timezone.utc)
 
                 job_name = record.display_job_name or "unknown"
-                try:
-                    names = json.loads(record.containers_stopped or "[]")
-                except (json.JSONDecodeError, TypeError):
-                    names = []
-
                 if names:
                     try:
                         by_name = {c["name"]: c["id"] for c in docker_service.list_containers(all=True)}
@@ -174,7 +171,7 @@ def _recover_interrupted_jobs() -> None:
                     message="Job was interrupted by an application restart",
                     details=(
                         f"Containers restored: {', '.join(names)}" if names
-                        else "No containers were recorded as stopped"
+                        else "No containers had been left stopped"
                     ),
                 ))
 

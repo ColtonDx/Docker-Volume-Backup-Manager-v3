@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
+from .harness import wait_for
 from .test_backup_restore import LABEL_KEY, run_backup, run_restore
 
 pytestmark = pytest.mark.integration
@@ -405,6 +406,87 @@ def test_terminated_worker_still_restarts_containers(
     )
 
 
+def test_timeout_during_the_upload_does_not_start_containers_again(env, make_storage, make_job, db):
+    """The real worker process, killed while its upload hangs: the containers
+    are running by then, and one the user stopped meanwhile stays stopped."""
+    import socket
+    import threading
+
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    job_name = f"hung-{env.run_id}"
+    vol = env.create_volume("hung-vol", {"f.txt": "data"})
+    container = env.create_workload("hung-app", volumes={vol: "/data"}, labels={LABEL_KEY: job_name})
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # an FTP server that never answers
+        storage = make_storage(f"hung-store-{env.run_id}", "ftp", {
+            "host": "127.0.0.1", "port": silent.getsockname()[1], "username": "u", "password": "p",
+            "path": "/",
+        })
+        job = make_job(job_name, storage, LABEL_KEY, job_name, timeout_seconds=20)
+        run = threading.Thread(target=backup_service._run_with_timeout, args=(job.id, "backup"))
+        run.start()
+
+        def exported():
+            db.expire_all()
+            record = db.query(BackupRecord).filter_by(job_id=job.id).one_or_none()
+            return record is not None and record.volumes_backed_up
+
+        wait_for(exported, timeout=19, interval=0.1, what="the volumes to be exported")
+        assert env.container_status(container) == "running"
+        container.stop(timeout=10)
+        run.join(40)
+
+    db.expire_all()
+    record = db.query(BackupRecord).filter_by(job_id=job.id).one()
+    assert record.status == "error" and "timed out" in record.error_message
+    assert json.loads(record.containers_stopped) == [container.name]
+    assert env.container_status(container) == "exited"
+
+
+def test_a_job_on_a_volume_in_use_waits_until_the_other_worker_is_dead(
+    env, make_storage, make_job, db
+):
+    """Real worker processes and two slots: the first run hangs and is killed at
+    its timeout; the second, on the same volume, starts only then."""
+    import socket
+    import threading
+
+    from app.models import BackupRecord
+    from app.services.backup_service import backup_service
+
+    vol = env.create_volume("shared-vol", {"f.txt": "data"})
+    jobs = []
+    with socket.create_server(("127.0.0.1", 0)) as silent, \
+         patch.object(backup_service, "_semaphore", threading.Semaphore(2)):
+        storage = make_storage(f"shared-store-{env.run_id}", "ftp", {
+            "host": "127.0.0.1", "port": silent.getsockname()[1], "username": "u", "password": "p",
+            "path": "/",
+        })
+        for n in (1, 2):
+            name = f"shared{n}-{env.run_id}"
+            env.create_workload(f"shared-app{n}", volumes={vol: "/data"}, labels={LABEL_KEY: name})
+            jobs.append(make_job(name, storage, LABEL_KEY, name, timeout_seconds=8).id)
+
+        def records(job_id):
+            db.expire_all()
+            return db.query(BackupRecord).filter_by(job_id=job_id).all()
+
+        backup_service.run_backup(jobs[0])
+        wait_for(lambda: records(jobs[0]), timeout=10, interval=0.1, what="the first run")
+        backup_service.run_backup(jobs[0])  # already running
+        backup_service.run_backup(jobs[1])
+        wait_for(
+            lambda: backup_service.job_activity(jobs[1]) is None and records(jobs[1]),
+            timeout=60, what="both runs to end",
+        )
+
+    first, second = records(jobs[0]), records(jobs[1])
+    assert len(first) == 1 and len(second) == 1
+    assert "timed out" in first[0].error_message
+    assert second[0].started_at >= first[0].completed_at
+
+
 def test_killed_worker_record_is_found_after_job_delete(
     env, make_storage, make_job, localfs_config, db
 ):
@@ -498,3 +580,72 @@ def test_imported_backup_without_a_volume_list_is_not_restored_over_volumes(
 
     assert env.read_volume(vol) == changed, "a record without a volume list overwrote a volume"
     assert env.container_status(container) == "running"
+
+
+def test_import_of_an_empty_volume_empties_it_and_succeeds(env, tmp_path):
+    """An empty volume is a valid backup: restoring it must not read as a failure."""
+    from app.services.docker_service import docker_service
+
+    vol = env.create_volume("empty-vol", {"later.txt": "x", ".hidden": "x", "..odd": "x", "d/f": "x"})
+    source = tmp_path / "empty.tar"
+    with tarfile.open(source, "w") as tar:
+        root = tarfile.TarInfo(".")
+        root.type = tarfile.DIRTYPE
+        tar.addfile(root)
+
+    assert docker_service.import_volume(vol, str(source)) is True
+    assert env.read_volume(vol) == {}
+
+
+def test_backup_and_restore_of_an_empty_volume(env, make_storage, make_job, localfs_config):
+    """Empty when backed up means empty after a restore, not "missing"."""
+    from app.database import SessionLocal
+    from app.models import LogEntry
+
+    job_name = f"empty-{env.run_id}"
+    empty = env.create_volume("rt-empty")
+    full = env.create_volume("rt-full", {"keep.txt": "x"})
+    env.create_workload("rt-app", volumes={empty: "/e", full: "/f"}, labels={LABEL_KEY: job_name})
+    storage = make_storage(f"empty-store-{env.run_id}", "localfs", localfs_config)
+    record = run_backup(make_job(job_name, storage, LABEL_KEY, job_name).id)
+    assert record.status == "success", record.error_message
+
+    env.write_volume(empty, {"later.txt": "x"})
+    run_restore(record.id)
+    assert env.read_volume(empty) == {} and env.read_volume(full) == {"keep.txt": "x"}
+    session = SessionLocal()
+    last = session.query(LogEntry).filter_by(job_name=job_name).order_by(LogEntry.id.desc()).first()
+    session.close()
+    assert last.level == "success", last.message
+
+
+def test_restore_does_not_import_over_a_volume_it_could_not_empty(
+    env, make_storage, make_job, localfs_config, db
+):
+    """Old and new files must never be mixed."""
+    from app.models import LogEntry
+    from app.services.docker_service import docker_service
+
+    job_name = f"noclear-{env.run_id}"
+    vol = env.create_volume("noclear-vol", {"old.txt": "old"})
+    env.create_workload("noclear-app", volumes={vol: "/data"}, labels={LABEL_KEY: job_name})
+    storage = make_storage(f"noclear-store-{env.run_id}", "localfs", localfs_config)
+    job = make_job(job_name, storage, LABEL_KEY, job_name)
+    record = run_backup(job.id)
+    env.write_volume(vol, {"newer.txt": "newer"})
+
+    containers = docker_service.client.containers
+    real_run = type(containers).run
+
+    def read_only_clear(self, image, command=None, **kwargs):
+        if "rm -rf" in str(command):
+            kwargs["volumes"] = {vol: {"bind": "/volume_data", "mode": "ro"}}
+        return real_run(self, image, command, **kwargs)
+
+    with patch.object(type(containers), "run", read_only_clear):
+        run_restore(record.id)
+
+    messages = [e.message for e in db.query(LogEntry).filter(
+        LogEntry.job_name == job_name, LogEntry.level == "error")]
+    assert any("could not import volume(s)" in m for m in messages), messages
+    assert env.read_volume(vol) == {"old.txt": "old", "newer.txt": "newer"}

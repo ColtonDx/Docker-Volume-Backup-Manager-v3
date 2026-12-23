@@ -549,6 +549,35 @@ def test_worker_refuses_volumes_missing_from_the_archive(seeded):
     assert "does not contain volume(s): ghost" in _task(tid).message
 
 
+def test_original_restore_reports_a_volume_missing_from_the_archive(seeded):
+    """It used to be left out silently, and the restore said success."""
+    _make_archive(seeded["archive"], {"db": {"dump.sql": b"select 1;\n"}})
+    tid = _queue_task(seeded["record"], target="original")
+    fake = FakeDocker(existing={"db", "files"})
+    _run(seeded["record"], tid, fake)
+
+    task = _task(tid)
+    assert task.status == "error" and "does not contain volume(s): files" in task.message
+    assert fake.stopped == [] and fake.imported == {}
+
+
+@pytest.mark.parametrize("engine", ["docker", "podman"])
+def test_original_restore_accepts_an_empty_volume(seeded, engine):
+    """Docker's export holds an empty volume's top directory; Podman's leaves
+    the top directory out for every volume, so the empty one has no entry."""
+    _make_archive(seeded["archive"], {"db": {"dump.sql": b"select 1;\n"}, "files": {}})
+    if engine == "podman":
+        with tarfile.open(seeded["archive"], "w:gz") as tar:
+            info = tarfile.TarInfo("db/dump.sql")
+            tar.addfile(info)
+    tid = _queue_task(seeded["record"], target="original")
+    fake = FakeDocker(existing={"db", "files"})
+    _run(seeded["record"], tid, fake)
+
+    assert _task(tid).status == "success", _task(tid).message
+    assert fake.imported == {"db": ["dump.sql"], "files": []}
+
+
 def test_worker_partial_failure_is_a_warning_and_removes_the_incomplete_volume(seeded):
     tid = _queue_task(seeded["record"], volume_map={"db": "db-copy", "files": "files-copy"})
     fake = FakeDocker(fail_import={"files-copy"})
@@ -1605,12 +1634,28 @@ def test_original_exception_between_volumes_leaves_containers_stopped(seeded):
     assert _job(seeded["job"]).attention_reason
 
 
-def test_original_failure_before_any_write_restarts_containers(seeded):
-    """A corrupt archive is found after the containers stop but before any import."""
+def test_corrupt_archive_is_refused_before_containers_are_stopped(seeded):
     seeded["archive"].write_bytes(b"not a tar.gz at all")
     tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
     fake = FakeDocker(existing={"db", "files"})
     _run(seeded["record"], tid, fake)
+    assert fake.stopped == [] and fake.imported == {}
+    assert _task(tid).status == "error"
+
+
+def test_original_failure_before_any_write_restarts_containers(seeded):
+    """The volumes about to be written cannot be saved: stopped, but nothing imported."""
+    from app.services.backup_service import BackupService, backup_service
+
+    def set_task(db, task, **fields):
+        if "volumes_touched" in fields:
+            raise RuntimeError("database is locked")
+        BackupService._set_task(db, task, **fields)
+
+    tid = _queue_task(seeded["record"], target="original", job_name=seeded["job_name"])
+    fake = FakeDocker(existing={"db", "files"})
+    with patch.object(backup_service, "_set_task", set_task):
+        _run(seeded["record"], tid, fake)
     assert fake.stopped == ["c1"] and fake.started == ["c1"]
     assert fake.imported == {}
     task = _task(tid)
