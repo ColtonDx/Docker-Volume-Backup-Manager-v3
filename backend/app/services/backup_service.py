@@ -117,8 +117,18 @@ ARCHIVE_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
 
 
 def archive_name(job_name: str, when: datetime) -> str:
-    """File name of a job's backup archive: ``<job name>_<YYYYMMDD_HHMMSS>.tar.gz``."""
-    return f"{job_name}_{when.strftime(ARCHIVE_TIMESTAMP_FORMAT)}.tar.gz"
+    """File name of a job's backup archive: ``<job name>_<YYYYMMDD_HHMMSS>.tar.gz``.
+
+    Raises ValueError if the job's name would make it more than a file name.
+    """
+    from app.services.storage_service import StorageService
+
+    name = f"{job_name}_{when.strftime(ARCHIVE_TIMESTAMP_FORMAT)}.tar.gz"
+    try:
+        StorageService.check_file_name(name)
+    except ValueError as exc:
+        raise ValueError(f"{exc}. Rename the job to back it up.") from exc
+    return name
 
 
 def archive_name_pattern(job_name: str):
@@ -605,6 +615,9 @@ class BackupService:
                     "Ensure the containers have named volumes attached."
                 )
 
+            # Before anything is stopped: an unsafe job name is refused here.
+            archive_file = archive_name(job.name, datetime.now(timezone.utc))
+
             # 3. Stop containers
             running = [c for c in containers if c["status"] == "running"]
             running_ids = [c["id"] for c in running]
@@ -626,7 +639,6 @@ class BackupService:
             # 4. Export volumes via helper containers and create tar.gz
             temp_dir = settings.BACKUP_TEMP_DIR
             temp_dir.mkdir(parents=True, exist_ok=True)
-            archive_file = archive_name(job.name, datetime.now(timezone.utc))
             archive_path = temp_dir / archive_file
 
             import tempfile

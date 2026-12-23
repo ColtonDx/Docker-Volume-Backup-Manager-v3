@@ -99,8 +99,19 @@ class StorageService:
 
     def upload(self, backend_type: str, config: dict[str, Any], local_path: str, remote_name: str) -> str:
         """Upload a file to the configured storage. Returns the remote path/key."""
+        self.check_file_name(remote_name)
         handler = self._get_handler(backend_type)
         return handler["upload"](config, local_path, remote_name)
+
+    @staticmethod
+    def check_file_name(name: str) -> None:
+        """Raise ValueError unless *name* is a plain file name.
+
+        Every backend appends it to the storage's folder, so a separator in it
+        could lead outside that folder.
+        """
+        if name in ("", ".", "..") or re.search(r"[/\\\0]", name):
+            raise ValueError(f"{name!r} is not a plain file name")
 
     # ------------------------------------------------------------------
     # Download
