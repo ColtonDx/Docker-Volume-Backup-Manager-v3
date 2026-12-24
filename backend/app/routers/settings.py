@@ -105,6 +105,29 @@ def _check_imported_localfs_paths(storages_list: list) -> None:
             )
 
 
+def _check_imported_storage_locations(db: Session, storages_list: list) -> None:
+    """Refuse an import that would point storages away from their recorded backups (409)."""
+    from app.routers.storages import count_backups_left_behind
+
+    moved = []
+    for item in storages_list:
+        storage = db.get(StorageBackend, item["id"])
+        if storage is None:
+            continue
+        try:
+            config = json.loads(item.get("config_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid JSON in storage_backends.json")
+        if backups := count_backups_left_behind(db, storage, item["type"], config):
+            moved.append(f"'{storage.name}' ({backups} backup(s))")
+    if moved:
+        raise HTTPException(status_code=409, detail=(
+            "Nothing was imported: the file has another location for storage(s) that hold "
+            f"backups: {', '.join(moved)}. If the archives are at the new location too, "
+            "change it on the Storages page first, then import again."
+        ))
+
+
 def _check_imported_job_names(jobs_list: list) -> None:
     """Refuse an import with a job name the job API would refuse (400)."""
     for item in jobs_list:
@@ -287,6 +310,7 @@ def import_config(
     storages_list = _read_json("storage_backends.json")
     if storages_list and isinstance(storages_list, list):
         _check_imported_localfs_paths(storages_list)
+        _check_imported_storage_locations(db, storages_list)
     # Job names become archive file names, so an unsafe one is refused here too.
     jobs_list = _read_json("backup_jobs.json")
     if jobs_list and isinstance(jobs_list, list):

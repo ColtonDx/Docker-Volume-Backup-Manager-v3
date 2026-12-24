@@ -243,11 +243,13 @@ def test_delete_remote_removes_the_object(
     record = run_backup(job.id)
     assert record.status == "success"
 
-    storage_service.delete_remote(storage_type, storage_config, record.storage_path)
+    assert storage_service.delete_remote(storage_type, storage_config, record.storage_path) is True
 
     # Reported as missing, not merely as "could not check".
     with pytest.raises(FileNotFoundError):
         storage_service.remote_size(storage_type, storage_config, record.storage_path)
+    if storage_type == "s3":  # accepts the delete of a missing object, so it is told apart
+        assert storage_service.delete_remote(storage_type, storage_config, record.storage_path) is False
 
 
 def test_multiple_volumes_are_all_captured(env, make_storage, make_job, localfs_config):

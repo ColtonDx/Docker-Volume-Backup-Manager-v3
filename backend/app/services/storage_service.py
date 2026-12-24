@@ -142,7 +142,11 @@ class StorageService:
     # ------------------------------------------------------------------
 
     def delete_remote(self, backend_type: str, config: dict[str, Any], remote_path: str) -> bool:
-        """Delete a remote object. Raises on failure so callers can react."""
+        """Delete a remote object. Raises on failure so callers can react.
+
+        Returns False if the backend accepted the delete although there was no
+        such object (S3 does); the other backends raise for that.
+        """
         handler = self._get_handler(backend_type)
         return handler["delete"](config, remote_path)
 
@@ -490,8 +494,18 @@ class StorageService:
         client = StorageService._s3_client(config)
         bucket = config["bucket"]
         key = remote_path.replace(f"s3://{bucket}/", "")
+        # S3 reports deleting a missing object as success, so ask first.
+        from botocore.exceptions import ClientError
+
+        found = True
+        try:
+            StorageService._s3_size(config, remote_path, client)
+        except FileNotFoundError:
+            found = False
+        except ClientError:
+            pass  # the credentials may delete but not read: the delete decides
         client.delete_object(Bucket=bucket, Key=key)
-        return True
+        return found
 
     @staticmethod
     def _s3_stream(config: dict, remote_path: str) -> ArchiveStream:
@@ -506,8 +520,8 @@ class StorageService:
         return ArchiveStream(body.read, int(size) if size is not None else None, stack)
 
     @staticmethod
-    def _s3_size(config: dict, remote_path: str) -> int:
-        client = StorageService._s3_client(config)
+    def _s3_size(config: dict, remote_path: str, client=None) -> int:
+        client = client or StorageService._s3_client(config)
         bucket = config["bucket"]
         key = remote_path.replace(f"s3://{bucket}/", "")
         from botocore.exceptions import ClientError
@@ -949,6 +963,34 @@ class StorageService:
                 "path": f"{remote}:{path_part}",
             })
         return results
+
+
+# The config fields existing backups are found through: change one and their
+# records point somewhere else. Folders, the S3 prefix and the rclone remote are
+# not listed because each record's storage_path already holds them.
+_LOCATION_FIELDS: dict[str, tuple[str, ...]] = {
+    "s3": ("endpoint_url", "bucket"),
+    "ftp": ("host", "port"),
+}
+
+
+def storage_location(backend_type: str, config: dict[str, Any]) -> tuple[str, ...]:
+    """Where a storage's existing backups are looked for, in a form that can be compared."""
+    if backend_type == "ftp" and not config.get("port"):
+        config = {**config, "port": 22 if config.get("use_sftp") else 21}
+    fields = _LOCATION_FIELDS.get(backend_type, ())
+    return (backend_type, *(str(config.get(f) or "").strip().rstrip("/") for f in fields))
+
+
+def archive_not_found_entry(record):
+    """The Logs page warning for a deleted record whose archive was not on its storage."""
+    from app.models import LogEntry
+
+    return LogEntry(
+        level="warning", job_name=record.display_job_name,
+        message=f"Backup #{record.id} removed, but its archive was not found on storage '{record.storage.name}'",
+        details=f"Looked for {record.storage_path}. If the storage was changed since, it may be at the old location.",
+    )
 
 
 # Handler registry — built once at module load time (all methods are static).

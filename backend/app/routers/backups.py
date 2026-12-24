@@ -48,7 +48,7 @@ from app.services.download_progress import (
     download_id_for_ticket,
     download_tracker,
 )
-from app.services.storage_service import ArchiveStream, storage_service
+from app.services.storage_service import ArchiveStream, archive_not_found_entry, storage_service
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 # The archive download is reached by browser navigation, which cannot send the
@@ -438,13 +438,15 @@ def delete_backup(backup_id: int, db: Session = Depends(get_db)):
             if storage:
                 config = json.loads(storage.config_json or "{}")
                 try:
-                    storage_service.delete_remote(storage.type, config, record.storage_path)
+                    found = storage_service.delete_remote(storage.type, config, record.storage_path)
                 except Exception as exc:
                     raise HTTPException(
                         status_code=500,
                         detail=f"Failed to delete file from storage: {exc}",
                     )
-                archive_deleted = True
+                archive_deleted = found is not False
+                if not archive_deleted:
+                    db.add(archive_not_found_entry(record))
 
         # The claim row goes with the record (ON DELETE CASCADE).
         db.delete(record)

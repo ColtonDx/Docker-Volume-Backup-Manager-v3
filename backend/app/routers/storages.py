@@ -61,15 +61,47 @@ def create_storage(body: StorageBackendCreate, db: Session = Depends(get_db)):
     return storage
 
 
+def count_backups_left_behind(db: Session, storage: StorageBackend, new_type: str, new_config: dict) -> int:
+    """How many of the storage's backups the new settings would look for somewhere else."""
+    from app.services.storage_service import storage_location
+
+    if storage_location(new_type, new_config) == storage_location(
+        storage.type, json.loads(storage.config_json or "{}")
+    ):
+        return 0
+    # A running backup counts: its archive goes to the old location.
+    has_archive = BackupRecord.storage_path.isnot(None) | (BackupRecord.status == "running")
+    return db.query(BackupRecord).filter(BackupRecord.storage_id == storage.id, has_archive).count()
+
+
 @router.put("/{storage_id}", response_model=StorageBackendOut)
-def update_storage(storage_id: int, body: StorageBackendUpdate, db: Session = Depends(get_db)):
+def update_storage(
+    storage_id: int,
+    body: StorageBackendUpdate,
+    force: bool = Query(False, description="Save although existing backups will be looked for at the new location"),
+    db: Session = Depends(get_db),
+):
     storage = db.get(StorageBackend, storage_id)
     if not storage:
         raise HTTPException(status_code=404, detail="Storage backend not found")
+    old_config = json.loads(storage.config_json or "{}")
+    new_type = body.type if body.type is not None else storage.type
+    new_config = body.config if body.config is not None else old_config
     if body.type is not None or body.config is not None:
-        _check_localfs_path(
-            body.type if body.type is not None else storage.type,
-            body.config if body.config is not None else json.loads(storage.config_json or "{}"),
+        _check_localfs_path(new_type, new_config)
+    backups = count_backups_left_behind(db, storage, new_type, new_config)
+    if backups and not force:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "storage_location_changed",
+                "backup_count": backups,
+                "message": (
+                    f"Storage backend '{storage.name}' has {backups} recorded backup(s), and this change "
+                    "makes DVBM look for them at another location. Add a new storage backend instead, "
+                    "or, if the archives are at the new location too, save anyway (force=true)."
+                ),
+            },
         )
     if body.name is not None:
         existing = db.query(StorageBackend).filter(
@@ -79,12 +111,17 @@ def update_storage(storage_id: int, body: StorageBackendUpdate, db: Session = De
         if existing:
             raise HTTPException(status_code=409, detail=f"A storage with the name '{body.name}' already exists")
         storage.name = body.name
+    if backups and storage.type == new_type == "s3":
+        # The records' paths name the bucket, so they follow it to the new one.
+        old, new = (f"s3://{c.get('bucket')}/" for c in (old_config, new_config))
+        for record in db.query(BackupRecord).filter(BackupRecord.storage_id == storage.id):
+            if (record.storage_path or "").startswith(old):
+                record.storage_path = new + record.storage_path.removeprefix(old)
     if body.type is not None:
         storage.type = body.type
     if body.config is not None:
         from app.secrets_mask import unmask_config
-        existing = json.loads(storage.config_json or "{}")
-        storage.config_json = json.dumps(unmask_config(body.config, existing))
+        storage.config_json = json.dumps(unmask_config(body.config, old_config))
     db.commit()
     db.refresh(storage)
     return storage
